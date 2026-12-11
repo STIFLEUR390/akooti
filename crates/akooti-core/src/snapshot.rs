@@ -20,6 +20,8 @@ pub const MAGIC: &[u8; 12] = b"AKOOTI-SNAP1";
 pub const SNAPSHOT_VERSION: u32 = 1;
 /// Largest header accepted (JSON metadata only).
 const MAX_HEADER_BYTES: u32 = 64 * 1024;
+/// Maximum snapshot size accepted on restore (512 MiB).
+const MAX_SNAPSHOT_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Metadata stored next to the encrypted files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +73,10 @@ pub fn restore(
         return Err(VaultError::InvalidInput(
             "a vault already exists at this location",
         ));
+    }
+    let metadata = fs::metadata(snapshot)?;
+    if metadata.len() > MAX_SNAPSHOT_BYTES {
+        return Err(VaultError::InvalidInput("snapshot exceeds maximum size"));
     }
     let bytes = fs::read(snapshot)?;
     let (header, meta, database) = decode(&bytes)?;

@@ -13,6 +13,7 @@ pub mod health;
 pub mod import_export;
 pub mod items;
 pub mod mcp;
+pub mod passkeys;
 pub mod routing;
 pub mod sync;
 pub mod system;

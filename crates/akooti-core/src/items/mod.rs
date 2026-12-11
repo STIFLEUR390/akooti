@@ -5,7 +5,11 @@ mod query;
 mod reveal;
 mod write;
 
-pub(crate) use history::count as password_history_count;
+pub use history::PasswordHistoryEntry;
+pub(crate) use history::{
+    count as password_history_count, list as list_password_history,
+    reveal as reveal_password_history,
+};
 pub(crate) use maintenance::purge_expired;
 pub(crate) use metadata::{add_custom_field, remove_custom_field, set_secret, update_metadata};
 pub(crate) use query::{

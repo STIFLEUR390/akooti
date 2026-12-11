@@ -12,8 +12,8 @@ use serde::Deserialize;
 use tauri::State;
 
 use crate::dto::{
-    CreateItemInput, CustomFieldInputDto, RevealedSecretDto, UpdateItemInput, VaultItemDto,
-    parse_secret_field,
+    CreateItemInput, CustomFieldInputDto, PasswordHistoryEntryDto, RevealedSecretDto,
+    TotpDetailsDto, UpdateItemInput, VaultItemDto, parse_secret_field,
 };
 use crate::error::CommandError;
 use crate::vault_runtime::VaultRuntime;
@@ -119,7 +119,7 @@ pub fn reveal_secret(
     Ok(RevealedSecretDto::new(revealed, now_millis()?))
 }
 
-/// Generates the current TOTP code for an item.
+/// Generates the current TOTP code for an item using its stored algorithm/digits/period.
 ///
 /// The code is a short-lived secret: it is returned once and never logged.
 #[tauri::command]
@@ -129,13 +129,76 @@ pub fn totp_code(
 ) -> Result<RevealedSecretDto, CommandError> {
     runtime.touch();
     let timestamp = now_millis()? / 1_000;
-    let code =
-        runtime.with_vault(|vault| vault.generate_totp(&id, TotpAlgorithm::Sha1, timestamp))?;
+    let (code, params) = runtime.with_vault(|vault| vault.generate_item_totp(&id, timestamp))?;
+    let period = u64::from(params.period.max(1));
+    let next_window = ((timestamp / period) + 1) * period;
     Ok(RevealedSecretDto {
         item_id: id,
         field: "totp".to_owned(),
         value: code.expose().to_owned(),
-        expires_at: (timestamp + 30) * 1_000,
+        expires_at: next_window * 1_000,
+    })
+}
+
+/// Generates the current TOTP code along with its algorithm, digits, and period.
+#[tauri::command]
+pub fn totp_details(
+    runtime: State<'_, Arc<VaultRuntime>>,
+    id: String,
+) -> Result<TotpDetailsDto, CommandError> {
+    runtime.touch();
+    let timestamp = now_millis()? / 1_000;
+    let (code, params) = runtime.with_vault(|vault| vault.generate_item_totp(&id, timestamp))?;
+    let period = u64::from(params.period.max(1));
+    let next_window = ((timestamp / period) + 1) * period;
+    let algorithm = match params.algorithm {
+        TotpAlgorithm::Sha1 => "SHA1",
+        TotpAlgorithm::Sha256 => "SHA256",
+        TotpAlgorithm::Sha512 => "SHA512",
+    };
+    Ok(TotpDetailsDto {
+        item_id: id,
+        value: code.expose().to_owned(),
+        expires_at: next_window * 1_000,
+        period: params.period,
+        digits: u32::from(params.digits),
+        algorithm: algorithm.to_owned(),
+    })
+}
+
+/// Lists password history timestamps for an item (never returns passwords).
+#[tauri::command]
+pub fn list_password_history(
+    runtime: State<'_, Arc<VaultRuntime>>,
+    item_id: String,
+) -> Result<Vec<PasswordHistoryEntryDto>, CommandError> {
+    runtime.touch();
+    let entries = runtime.with_vault(|vault| vault.list_password_history(&item_id))?;
+    Ok(entries
+        .into_iter()
+        .map(|entry| PasswordHistoryEntryDto {
+            id: entry.id,
+            item_id: entry.item_id,
+            changed_at: entry.changed_at,
+        })
+        .collect())
+}
+
+/// Reveals one archived password entry for an explicit user gesture (30s expiry).
+#[tauri::command]
+pub fn reveal_password_history(
+    runtime: State<'_, Arc<VaultRuntime>>,
+    item_id: String,
+    history_id: String,
+) -> Result<RevealedSecretDto, CommandError> {
+    runtime.touch();
+    let secret =
+        runtime.with_vault(|vault| vault.reveal_password_history(&item_id, &history_id))?;
+    Ok(RevealedSecretDto {
+        item_id,
+        field: "password_history".to_owned(),
+        value: secret.expose().to_owned(),
+        expires_at: now_millis()? + 30_000,
     })
 }
 

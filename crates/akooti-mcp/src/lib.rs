@@ -179,12 +179,16 @@ impl AkootiServer {
             // Same guard for the passkey bodies: a WebAuthn ceremony is driven
             // by the user's browser, and no tool asks for one. Answering a
             // refusal keeps an unexpected body from being handed to an agent.
-            ResponseBody::PasskeyRegistration(_) | ResponseBody::PasskeyAssertion(_) => {
-                Ok(tool_error(
-                    "forbidden",
-                    "passkey ceremonies belong to the browser extension",
-                ))
-            }
+            ResponseBody::PasskeyRegistration(_)
+            | ResponseBody::PasskeyAssertion(_)
+            | ResponseBody::PasskeyList { .. } => Ok(tool_error(
+                "forbidden",
+                "passkey ceremonies belong to the browser extension",
+            )),
+            ResponseBody::SavedTotp { .. } => Ok(tool_error(
+                "forbidden",
+                "2FA enrollment belongs to the browser extension",
+            )),
             ResponseBody::Error { code, message } => Ok(tool_error(&code, &message)),
         }
     }
@@ -304,6 +308,7 @@ fn search_payload(items: &[ItemSummary]) -> Value {
                 "primaryUrl": item.primary_url,
                 "username": item.username,
                 "folderIds": item.folder_ids,
+                "uris": item.uris,
                 "hasTotp": item.has_totp,
                 "expiresAt": item.expires_at,
             })
@@ -443,6 +448,7 @@ mod tests {
             primary_url: Some("http://localhost:2375".to_owned()),
             username: Some("agent".to_owned()),
             folder_ids: vec!["f".to_owned()],
+            uris: Vec::new(),
             has_totp: true,
             expires_at: None,
         }];
@@ -473,5 +479,42 @@ mod tests {
             Response::ok(body).protocol_version,
             akooti_ipc::PROTOCOL_VERSION
         );
+    }
+
+    #[test]
+    fn extension_only_responses_are_blocked_from_mcp() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("daemon.sock");
+        let listener = UnixListener::bind(&path).expect("bind");
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept");
+            akooti_ipc::read_frame(&mut stream).expect("request");
+            let reply = Response::ok(ResponseBody::SavedTotp {
+                item: ItemSummary {
+                    id: "item-1".to_owned(),
+                    title: "Site".to_owned(),
+                    item_type: "login".to_owned(),
+                    primary_url: Some("https://example.test".to_owned()),
+                    username: Some("alice".to_owned()),
+                    folder_ids: vec!["f".to_owned()],
+                    uris: Vec::new(),
+                    has_totp: true,
+                    expires_at: None,
+                },
+            });
+            let encoded = serde_json::to_vec(&reply).expect("encode");
+            akooti_ipc::write_frame(&mut stream, &encoded).expect("reply");
+            stream.flush().expect("flush");
+        });
+
+        let server = AkootiServer::at(&path, "ak_mcp_test".to_owned());
+        let result = server
+            .exchange(akooti_ipc::Request::VaultStatus {
+                token: "ak_mcp_test".to_owned(),
+            })
+            .expect("result");
+        let rendered = serde_json::to_string(&result).expect("render");
+        assert!(rendered.contains("forbidden"));
+        handle.join().expect("join");
     }
 }

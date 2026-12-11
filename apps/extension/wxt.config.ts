@@ -14,8 +14,22 @@ export default defineConfig({
     name: "Akooti",
     description:
       "Pont entre le coffre Akooti et le navigateur : remplissage aveugle, copie de secrets et passkeys.",
-    // `nativeMessaging` is the only way to reach the daemon: no HTTP, no port.
-    permissions: ["nativeMessaging", "storage", "scripting", "activeTab", "clipboardWrite"],
+    // `nativeMessaging` talks to the local daemon; `alarms` drives the 15-min auto-lock
+    // for optional Supabase fallback sessions without keeping a timer alive.
+    permissions: [
+      "nativeMessaging",
+      "storage",
+      "scripting",
+      "activeTab",
+      "clipboardWrite",
+      "alarms",
+    ],
+    content_security_policy:
+      browser === "firefox"
+        ? "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'"
+        : {
+            extension_pages: "script-src 'self' 'wasm-unsafe-eval'; object-src 'self'",
+          },
     // The main-world WebAuthn shim is injected as a web-accessible resource.
     web_accessible_resources: [
       {

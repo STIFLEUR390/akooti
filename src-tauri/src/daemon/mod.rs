@@ -21,12 +21,13 @@ use std::sync::Arc;
 use std::thread;
 
 use akooti_core::{
-    AuditStatus, McpAction, McpFillPlan, McpPrincipal, McpScope, NewAuditEntry, VaultError,
+    AuditStatus, McpAction, McpFillPlan, McpPrincipal, McpScope, NewAuditEntry, UriMatchType,
+    VaultError,
 };
 use akooti_ipc::{
-    ExecOutcome, FillOutcome, FillPayload, FillStatus, Handshake, ItemSummary, PROTOCOL_VERSION,
-    PasskeyCredential, PasskeySignature, Request, Response, ResponseBody, SelectorOverride,
-    VaultStatus, read_frame, socket_path, write_frame,
+    ExecOutcome, FillOutcome, FillPayload, FillStatus, Handshake, ItemSummary, ItemUriSummary,
+    PROTOCOL_VERSION, PasskeyCredential, PasskeySignature, PasskeySummary, Request, Response,
+    ResponseBody, SelectorOverride, VaultStatus, read_frame, socket_path, write_frame,
 };
 use base64::Engine;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -188,7 +189,7 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
             limit,
         } => with_principal(runtime, &token, |principal| {
             let items = runtime
-                .with_vault(|vault| vault.mcp_search(principal, &query, limit.clamp(1, 200)))
+                .with_vault(|vault| vault.mcp_search(principal, &query, limit.clamp(1, 500)))
                 .map_err(|error| denial(runtime, principal, error, "vault_search", None))?;
             Ok(ResponseBody::Search {
                 items: items.iter().map(summary).collect(),
@@ -224,6 +225,7 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
             origin,
             selectors,
             target,
+            allow_domain_match,
         } => with_principal(runtime, &token, |principal| {
             // The extension is the only peer allowed to receive a value: it is
             // the process that writes the page. An agent connection asking for
@@ -242,7 +244,13 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
             }
             let fill = runtime
                 .with_vault(|vault| {
-                    vault.mcp_extension_fill(principal, &item_id, &origin, McpScope::BlindFill)
+                    vault.mcp_extension_fill_with_mode(
+                        principal,
+                        &item_id,
+                        &origin,
+                        McpScope::BlindFill,
+                        allow_domain_match,
+                    )
                 })
                 .map_err(|error| {
                     denial(runtime, principal, error, "blind_autofill", Some(&origin))
@@ -293,6 +301,8 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
             user_handle,
             user_name,
             challenge,
+            exclude_credentials,
+            discoverable,
         } => with_principal(runtime, &token, |principal| {
             // A passkey is a credential the vault signs with: only the browser
             // bridge may ask for one, never an agent connection.
@@ -310,6 +320,10 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
                 });
                 return Err(Response::error("forbidden", "access denied"));
             }
+            let mut decoded_excludes = Vec::with_capacity(exclude_credentials.len());
+            for cred in &exclude_credentials {
+                decoded_excludes.push(decode_base64url(cred, "excluded credential id")?);
+            }
             let request = akooti_core::PasskeyRegistration {
                 rp_name,
                 user_handle: decode_base64url(&user_handle, "user handle")?,
@@ -317,6 +331,9 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
                 challenge: decode_base64url(&challenge, "challenge")?,
                 origin: origin.clone(),
                 rp_id: rp_id.clone(),
+                exclude_credentials: decoded_excludes,
+                discoverable,
+                item_id: None,
             };
             let registered = runtime
                 .with_vault(|vault| vault.passkey_register(principal, &request))
@@ -344,6 +361,7 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
             rp_id,
             challenge,
             allow_credentials,
+            selected_credential_id,
         } => with_principal(runtime, &token, |principal| {
             if client != ClientKind::NativeHost {
                 let _ = runtime.record_audit(NewAuditEntry {
@@ -363,11 +381,16 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
             for credential in &allow_credentials {
                 credentials.push(decode_base64url(credential, "credential id")?);
             }
+            let selected = selected_credential_id
+                .as_deref()
+                .map(|id| decode_base64url(id, "selected credential id"))
+                .transpose()?;
             let request = akooti_core::PasskeyAssertion {
                 origin: origin.clone(),
                 rp_id: rp_id.clone(),
                 challenge: decode_base64url(&challenge, "challenge")?,
                 allow_credentials: credentials,
+                selected_credential_id: selected,
             };
             let signed = runtime
                 .with_vault(|vault| vault.passkey_assert(principal, &request))
@@ -389,6 +412,99 @@ pub(crate) fn dispatch(runtime: &VaultRuntime, request: Request, client: ClientK
                 signature: encode_base64url(&signed.signature),
                 user_handle: signed.user_handle.as_deref().map(encode_base64url),
             }))
+        }),
+        Request::VaultPasskeyList {
+            token,
+            origin,
+            rp_id,
+        } => with_principal(runtime, &token, |principal| {
+            if client != ClientKind::NativeHost {
+                let _ = runtime.record_audit(NewAuditEntry {
+                    token_id: Some(principal.token_id.clone()),
+                    action: McpAction::AccessDenied,
+                    target_item_id: None,
+                    target_folder_id: None,
+                    target_origin: Some(origin.clone()),
+                    status: AuditStatus::Denied,
+                    details: Some(
+                        "passkey listing requested outside the browser bridge".to_owned(),
+                    ),
+                });
+                return Err(Response::error("forbidden", "access denied"));
+            }
+            let list = runtime
+                .with_vault(|vault| vault.list_passkeys_for_rp(principal, &origin, &rp_id))
+                .map_err(|error| {
+                    denial(runtime, principal, error, "passkey_list", Some(&origin))
+                })?;
+            let passkeys = list
+                .into_iter()
+                .map(|pk| PasskeySummary {
+                    id: pk.id,
+                    credential_id: encode_base64url(&pk.credential_id),
+                    rp_id: pk.rp_id,
+                    rp_name: pk.rp_name,
+                    user_handle: encode_base64url(&pk.user_handle),
+                    user_name: pk.user_name,
+                    item_id: pk.item_id,
+                    discoverable: pk.discoverable,
+                    created_at: pk.created_at,
+                    last_used_at: pk.last_used_at,
+                })
+                .collect();
+            Ok(ResponseBody::PasskeyList { passkeys })
+        }),
+        Request::VaultSaveTotp {
+            token,
+            item_id,
+            origin,
+            title,
+            username,
+            totp_input,
+        } => with_principal(runtime, &token, |principal| {
+            if client != ClientKind::NativeHost {
+                let _ = runtime.record_audit(NewAuditEntry {
+                    token_id: Some(principal.token_id.clone()),
+                    action: McpAction::AccessDenied,
+                    target_item_id: item_id.clone(),
+                    target_folder_id: None,
+                    target_origin: Some(origin.clone()),
+                    status: AuditStatus::Denied,
+                    details: Some("2FA enrollment requested outside the browser bridge".to_owned()),
+                });
+                return Err(Response::error("forbidden", "access denied"));
+            }
+            let action = if item_id.is_some() {
+                McpAction::BlindAutofill
+            } else {
+                McpAction::CreateAndFill
+            };
+            let item = runtime
+                .with_vault_mut(|vault| {
+                    vault.mcp_save_totp(
+                        principal,
+                        item_id.as_deref(),
+                        &origin,
+                        title.as_deref(),
+                        username.as_deref(),
+                        totp_input.expose(),
+                    )
+                })
+                .map_err(|error| {
+                    denial(runtime, principal, error, action.as_str(), Some(&origin))
+                })?;
+            record(
+                runtime,
+                principal,
+                action,
+                AuditStatus::Success,
+                Some(&item.id),
+                Some(&origin),
+                Some("2FA secret enrolled via browser extension".to_owned()),
+            )?;
+            Ok(ResponseBody::SavedTotp {
+                item: summary(&item),
+            })
         }),
         Request::VaultCdpAutofill {
             token,
@@ -680,6 +796,16 @@ fn status_of(runtime: &VaultRuntime, principal: &McpPrincipal) -> VaultStatus {
     }
 }
 
+const fn uri_match_type_name(match_type: UriMatchType) -> &'static str {
+    match match_type {
+        UriMatchType::Domain => "domain",
+        UriMatchType::Host => "host",
+        UriMatchType::StartsWith => "starts_with",
+        UriMatchType::Exact => "exact",
+        UriMatchType::Regex => "regex",
+    }
+}
+
 fn summary(item: &akooti_core::VaultItem) -> ItemSummary {
     ItemSummary {
         id: item.id.clone(),
@@ -688,6 +814,14 @@ fn summary(item: &akooti_core::VaultItem) -> ItemSummary {
         primary_url: item.primary_url.clone(),
         username: item.username.clone(),
         folder_ids: item.folder_ids.clone(),
+        uris: item
+            .uris
+            .iter()
+            .map(|entry| ItemUriSummary {
+                uri: entry.uri.clone(),
+                match_type: uri_match_type_name(entry.match_type).to_owned(),
+            })
+            .collect(),
         has_totp: item.has_totp,
         expires_at: item.expires_at,
     }
@@ -839,6 +973,8 @@ mod tests {
             user_handle: encode_base64url(&[7_u8; 16]),
             user_name: "user@example.test".to_owned(),
             challenge: encode_base64url(&[1_u8; 32]),
+            exclude_credentials: Vec::new(),
+            discoverable: true,
         }
     }
 
@@ -882,6 +1018,7 @@ mod tests {
                 rp_id: "example.test".to_owned(),
                 challenge: encode_base64url(&[2_u8; 32]),
                 allow_credentials: vec![credential.id.clone()],
+                selected_credential_id: None,
             },
             ClientKind::NativeHost,
         );
@@ -963,6 +1100,70 @@ mod tests {
                 assert!(message.contains("challenge"));
             }
             other => panic!("unexpected body: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn passkey_list_and_save_totp_require_native_host_and_work() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = akooti_core::VaultPaths::under_app_data(temp.path());
+        let runtime = VaultRuntime::new(paths);
+        runtime.create("password").expect("create vault");
+        let issued = runtime
+            .with_vault_mut(|vault| {
+                vault.create_mcp_token(NewMcpToken {
+                    name: "Akooti browser extension".to_owned(),
+                    scopes: vec![
+                        McpScope::ReadMetadata,
+                        McpScope::BlindFill,
+                        McpScope::CreateAndFill,
+                    ],
+                    folder_ids: vec![akooti_core::PERSONAL_FOLDER_ID.to_owned()],
+                    default_create_folder_id: Some(akooti_core::PERSONAL_FOLDER_ID.to_owned()),
+                    expires_at: None,
+                })
+            })
+            .expect("issue token");
+        let token = issued.secret.to_string();
+
+        // Register discoverable passkey, then list it over NativeHost.
+        let _ = dispatch(&runtime, registration(&token), ClientKind::NativeHost);
+        let listed = dispatch(
+            &runtime,
+            Request::VaultPasskeyList {
+                token: token.clone(),
+                origin: "https://example.test".to_owned(),
+                rp_id: "example.test".to_owned(),
+            },
+            ClientKind::NativeHost,
+        );
+        match listed.body {
+            ResponseBody::PasskeyList { passkeys } => assert_eq!(passkeys.len(), 1),
+            other => panic!("unexpected list reply: {other:?}"),
+        }
+
+        // MCP clients cannot call VaultPasskeyList or VaultSaveTotp.
+        let save_req = Request::VaultSaveTotp {
+            token: token.clone(),
+            item_id: None,
+            origin: "https://twofa.example.test".to_owned(),
+            title: Some("2FA Test".to_owned()),
+            username: Some("alice".to_owned()),
+            totp_input: akooti_ipc::SecretInput::new("JBSWY3DPEHPK3PXP".to_owned()),
+        };
+        let mcp_refused = dispatch(&runtime, save_req.clone(), ClientKind::Mcp);
+        assert!(matches!(
+            mcp_refused.body,
+            ResponseBody::Error { ref code, .. } if code == "forbidden"
+        ));
+
+        let saved = dispatch(&runtime, save_req, ClientKind::NativeHost);
+        match saved.body {
+            ResponseBody::SavedTotp { item } => {
+                assert!(item.has_totp);
+                assert_eq!(item.title, "2FA Test");
+            }
+            other => panic!("unexpected save_totp reply: {other:?}"),
         }
     }
 }

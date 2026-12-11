@@ -111,5 +111,6 @@ function nonceOfCurrentScript(): string | null {
     return null;
   }
   const nonce = script.dataset.akootiNonce;
+  delete script.dataset.akootiNonce;
   return typeof nonce === "string" && nonce.length > 0 ? nonce : null;
 }

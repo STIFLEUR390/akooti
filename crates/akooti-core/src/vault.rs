@@ -79,6 +79,66 @@ impl Vault {
         })
     }
 
+    /// Restores a vault on a new device from its remote sync envelope and master password.
+    ///
+    /// Verifies the master password against `wrapped_master_key` before writing any files.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidCredentials`] for a wrong password,
+    /// [`VaultError::InvalidInput`] if vault paths already exist or the envelope is invalid,
+    /// and database/filesystem errors if writing fails.
+    pub fn restore_from_envelope(
+        paths: &VaultPaths,
+        password: &str,
+        envelope: &crate::sync::SyncEnvelope,
+    ) -> Result<Self, VaultError> {
+        if paths.header.exists() || paths.database.exists() {
+            return Err(VaultError::InvalidInput("vault paths already exist"));
+        }
+        let decoded = crate::sync::decode_envelope(envelope)?;
+        let database_key = derive_key(password, &decoded.salt, decoded.kdf)?;
+        let master_key = unwrap_master_key(
+            &database_key,
+            &decoded.wrapped_key,
+            &master_key_aad(&decoded.vault_id),
+        )?;
+        if let Some(parent) = paths.header.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        let header = VaultHeader {
+            salt: decoded.salt,
+            kdf: decoded.kdf,
+        };
+        let mut connection = db::open_encrypted(&paths.database, &database_key)?;
+        let initialized = (|| {
+            db::migrate(&mut connection)?;
+            db::insert_meta(
+                &connection,
+                &decoded.vault_id,
+                &decoded.salt,
+                decoded.kdf,
+                &decoded.wrapped_key,
+                15,
+                unix_seconds(SystemTime::now())?,
+            )?;
+            header.create_new(&paths.header)?;
+            Ok::<_, VaultError>(())
+        })();
+        match initialized {
+            Ok(()) => Ok(Self {
+                paths: paths.clone(),
+                connection,
+                master_key,
+                auto_lock_minutes: 15,
+            }),
+            Err(error) => {
+                drop(connection);
+                cleanup_failed_creation(paths, error)
+            }
+        }
+    }
+
     fn create_at(paths: &VaultPaths, password: &str, now: SystemTime) -> Result<Self, VaultError> {
         if paths.header.exists() || paths.database.exists() {
             return Err(VaultError::InvalidInput("vault paths already exist"));

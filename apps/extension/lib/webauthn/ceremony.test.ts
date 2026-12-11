@@ -33,6 +33,8 @@ describe("the request sent for one ceremony", () => {
       userHandle: "BwcHBwc",
       userName: "user@example.test",
       challenge: "AQIDBAUGBwgJCgsMDQ4PEA",
+      excludeCredentials: [],
+      discoverable: false,
     });
   });
 
@@ -46,6 +48,7 @@ describe("the request sent for one ceremony", () => {
       rpId: "example.test",
       challenge: "AQIDBAUGBwgJCgsMDQ4PEA",
       allowCredentials: ["YWJj", "ZGVm"],
+      selectedCredentialId: null,
     });
   });
 

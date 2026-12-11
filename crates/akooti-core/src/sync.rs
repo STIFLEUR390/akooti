@@ -262,6 +262,49 @@ pub(crate) fn mark(
     Ok(())
 }
 
+pub(crate) struct DecodedEnvelope {
+    pub(crate) vault_id: String,
+    pub(crate) salt: [u8; crate::crypto::SALT_LEN],
+    pub(crate) kdf: crate::crypto::KdfParams,
+    pub(crate) wrapped_key: EncryptedValue,
+}
+
+pub(crate) fn decode_envelope(envelope: &SyncEnvelope) -> Result<DecodedEnvelope, VaultError> {
+    if envelope.vault_id.trim().is_empty() {
+        return Err(VaultError::InvalidInput(
+            "missing vault_id in sync envelope",
+        ));
+    }
+    let salt: [u8; crate::crypto::SALT_LEN] = BASE64
+        .decode(&envelope.kdf_salt)
+        .map_err(|_| VaultError::InvalidInput("invalid kdf_salt in sync envelope"))?
+        .try_into()
+        .map_err(|_| VaultError::InvalidInput("invalid kdf_salt length in sync envelope"))?;
+    let kdf = crate::crypto::KdfParams {
+        memory_kib: u32::try_from(envelope.kdf_memory_kib)
+            .map_err(|_| VaultError::InvalidInput("invalid kdf_memory_kib"))?,
+        iterations: u32::try_from(envelope.kdf_iterations)
+            .map_err(|_| VaultError::InvalidInput("invalid kdf_iterations"))?,
+        parallelism: u32::try_from(envelope.kdf_parallelism)
+            .map_err(|_| VaultError::InvalidInput("invalid kdf_parallelism"))?,
+    };
+    kdf.validate()?;
+    let ciphertext = BASE64
+        .decode(&envelope.wrapped_master_key)
+        .map_err(|_| VaultError::InvalidInput("invalid wrapped_master_key"))?;
+    let nonce: [u8; crate::crypto::NONCE_LEN] = BASE64
+        .decode(&envelope.wrapped_key_nonce)
+        .map_err(|_| VaultError::InvalidInput("invalid wrapped_key_nonce"))?
+        .try_into()
+        .map_err(|_| VaultError::InvalidInput("invalid wrapped_key_nonce length"))?;
+    Ok(DecodedEnvelope {
+        vault_id: envelope.vault_id.clone(),
+        salt,
+        kdf,
+        wrapped_key: EncryptedValue { ciphertext, nonce },
+    })
+}
+
 pub(crate) fn envelope(connection: &Connection) -> Result<SyncEnvelope, VaultError> {
     let meta = db::read_meta(connection)?.ok_or(VaultError::CorruptVault)?;
     Ok(SyncEnvelope {
@@ -313,6 +356,18 @@ struct FolderPayload {
     deleted_at: Option<i64>,
 }
 
+fn default_totp_algorithm() -> String {
+    "SHA1".to_owned()
+}
+
+const fn default_totp_digits() -> i64 {
+    6
+}
+
+const fn default_totp_period() -> i64 {
+    30
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 struct ItemPayload {
     id: String,
@@ -322,6 +377,12 @@ struct ItemPayload {
     username: Option<String>,
     password: Option<String>,
     totp_secret: Option<String>,
+    #[serde(default = "default_totp_algorithm")]
+    totp_algorithm: String,
+    #[serde(default = "default_totp_digits")]
+    totp_digits: i64,
+    #[serde(default = "default_totp_period")]
+    totp_period: i64,
     notes: Option<String>,
     selectors: SelectorsPayload,
     favorite: bool,
@@ -350,7 +411,11 @@ struct PasskeyPayload {
     encrypted_private_key: String,
     private_key_nonce: String,
     sign_count: i64,
+    #[serde(default)]
+    discoverable: bool,
     created_at: i64,
+    #[serde(default)]
+    updated_at: Option<i64>,
     last_used_at: Option<i64>,
     deleted_at: Option<i64>,
 }
@@ -417,7 +482,8 @@ pub(crate) fn records(
             "SELECT id, item_type, title, primary_url, username, favorite, expires_at,
                     created_by_agent, zxcvbn_score, is_compromised, password_updated_at,
                     created_at, updated_at, deleted_at, username_selector,
-                    password_selector, totp_selector, submit_selector
+                    password_selector, totp_selector, submit_selector,
+                    totp_algorithm, totp_digits, totp_period
              FROM vault_items ORDER BY id",
         )?;
         statement
@@ -443,6 +509,11 @@ pub(crate) fn records(
                         row.get::<_, Option<String>>(16)?,
                         row.get::<_, Option<String>>(17)?,
                     ),
+                    (
+                        row.get::<_, String>(18)?,
+                        row.get::<_, i64>(19)?,
+                        row.get::<_, i64>(20)?,
+                    ),
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -464,6 +535,7 @@ pub(crate) fn records(
             updated_at,
             deleted_at,
             selectors,
+            totp_params,
         ) = row;
         let deleted = deleted_at.is_some();
         let (password, totp_secret, notes) = if deleted {
@@ -494,6 +566,9 @@ pub(crate) fn records(
             username,
             password,
             totp_secret,
+            totp_algorithm: totp_params.0,
+            totp_digits: totp_params.1,
+            totp_period: totp_params.2,
             notes,
             selectors: SelectorsPayload {
                 username: selectors.0,
@@ -527,8 +602,8 @@ pub(crate) fn records(
     let passkeys = {
         let mut statement = connection.prepare(
             "SELECT id, item_id, credential_id, rp_id, rp_name, user_handle, user_name,
-                    encrypted_private_key, private_key_nonce, sign_count, created_at,
-                    last_used_at, deleted_at
+                    encrypted_private_key, private_key_nonce, sign_count, discoverable,
+                    created_at, updated_at, last_used_at, deleted_at
              FROM passkeys ORDER BY id",
         )?;
         statement
@@ -548,9 +623,11 @@ pub(crate) fn records(
                     encrypted_private_key: BASE64.encode(key),
                     private_key_nonce: BASE64.encode(nonce),
                     sign_count: row.get(9)?,
-                    created_at: row.get(10)?,
-                    last_used_at: row.get(11)?,
-                    deleted_at: row.get(12)?,
+                    discoverable: row.get(10)?,
+                    created_at: row.get(11)?,
+                    updated_at: row.get(12)?,
+                    last_used_at: row.get(13)?,
+                    deleted_at: row.get(14)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?
@@ -560,7 +637,10 @@ pub(crate) fn records(
             master_key,
             SyncRecordType::Passkey,
             &passkey.id,
-            passkey.deleted_at.unwrap_or(passkey.created_at),
+            passkey
+                .deleted_at
+                .or(passkey.updated_at)
+                .unwrap_or(passkey.created_at),
             passkey.deleted_at.is_some(),
             &passkey,
         )?);
@@ -689,7 +769,7 @@ fn local_timestamp(
             "SELECT COALESCE(deleted_at, updated_at) FROM {table} WHERE id = ?1"
         }
         SyncRecordType::Passkey => {
-            "SELECT COALESCE(deleted_at, created_at) FROM {table} WHERE id = ?1"
+            "SELECT COALESCE(deleted_at, updated_at, created_at) FROM {table} WHERE id = ?1"
         }
         SyncRecordType::RoutingRule => "SELECT created_at FROM {table} WHERE id = ?1",
     };
@@ -827,6 +907,9 @@ fn write_item(
         payload.created_at,
         payload.updated_at,
         payload.deleted_at,
+        payload.totp_algorithm,
+        payload.totp_digits,
+        payload.totp_period,
     ];
     let sql = if exists {
         "UPDATE vault_items SET item_type = ?2, title = ?3, primary_url = ?4, username = ?5,
@@ -835,7 +918,8 @@ fn write_item(
                 username_selector = ?12, password_selector = ?13, totp_selector = ?14,
                 submit_selector = ?15, zxcvbn_score = ?16, is_compromised = ?17,
                 password_updated_at = ?18, created_by_agent = ?19, expires_at = ?20,
-                favorite = ?21, created_at = ?22, updated_at = ?23, deleted_at = ?24
+                favorite = ?21, created_at = ?22, updated_at = ?23, deleted_at = ?24,
+                totp_algorithm = ?25, totp_digits = ?26, totp_period = ?27
          WHERE id = ?1"
     } else {
         "INSERT INTO vault_items (
@@ -843,19 +927,51 @@ fn write_item(
            encrypted_totp_secret, totp_nonce, encrypted_notes, notes_nonce, username_selector,
            password_selector, totp_selector, submit_selector, zxcvbn_score, is_compromised,
            password_updated_at, created_by_agent, expires_at, favorite, created_at, updated_at,
-           deleted_at
+           deleted_at, totp_algorithm, totp_digits, totp_period
          ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17,
-                   ?18, ?19, ?20, ?21, ?22, ?23, ?24)"
+                   ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27)"
     };
     connection.execute(sql, values)?;
 
     if payload.deleted_at.is_none() {
+        connection.execute("DELETE FROM item_folders WHERE item_id = ?1", [&payload.id])?;
+        let mut inserted_folders = 0_usize;
         for folder_id in &payload.folder_ids {
-            connection.execute(
-                "INSERT OR IGNORE INTO item_folders (item_id, folder_id, added_at)
-                 VALUES (?1, ?2, ?3)",
-                params![payload.id, folder_id, payload.updated_at],
-            )?;
+            let folder_exists: bool = connection
+                .query_row("SELECT 1 FROM folders WHERE id = ?1", [folder_id], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .is_some();
+            if folder_exists {
+                connection.execute(
+                    "INSERT OR IGNORE INTO item_folders (item_id, folder_id, added_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![payload.id, folder_id, payload.updated_at],
+                )?;
+                inserted_folders += 1;
+            }
+        }
+        if inserted_folders == 0 {
+            let personal_exists: bool = connection
+                .query_row(
+                    "SELECT 1 FROM folders WHERE id = ?1",
+                    [crate::models::PERSONAL_FOLDER_ID],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if personal_exists {
+                connection.execute(
+                    "INSERT OR IGNORE INTO item_folders (item_id, folder_id, added_at)
+                     VALUES (?1, ?2, ?3)",
+                    params![
+                        payload.id,
+                        crate::models::PERSONAL_FOLDER_ID,
+                        payload.updated_at
+                    ],
+                )?;
+            }
         }
         connection.execute("DELETE FROM item_uris WHERE item_id = ?1", [&payload.id])?;
         for uri in &payload.uris {
@@ -917,15 +1033,15 @@ fn apply_passkey(
 ) -> Result<bool, VaultError> {
     let payload: PasskeyPayload =
         serde_json::from_slice(plaintext).map_err(|_| VaultError::CorruptVault)?;
-    let local: Option<(i64, i64, Option<i64>)> = connection
+    let local: Option<(i64, i64, Option<i64>, Option<i64>)> = connection
         .query_row(
-            "SELECT sign_count, created_at, deleted_at FROM passkeys WHERE id = ?1",
+            "SELECT sign_count, created_at, updated_at, deleted_at FROM passkeys WHERE id = ?1",
             [&record.id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?;
-    if let Some((sign_count, created_at, deleted_at)) = local {
-        let local_key = deleted_at.unwrap_or(created_at);
+    if let Some((sign_count, created_at, updated_at, deleted_at)) = local {
+        let local_key = deleted_at.or(updated_at).unwrap_or(created_at);
         if payload.sign_count <= sign_count && record.client_updated_at < local_key {
             return Ok(false);
         }
@@ -947,17 +1063,18 @@ fn apply_passkey(
     connection.execute(
         "INSERT INTO passkeys (
            id, item_id, credential_id, rp_id, rp_name, user_handle, user_name,
-           encrypted_private_key, private_key_nonce, sign_count, created_at, last_used_at,
-           deleted_at
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+           encrypted_private_key, private_key_nonce, sign_count, discoverable,
+           created_at, updated_at, last_used_at, deleted_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
          ON CONFLICT(id) DO UPDATE SET item_id = excluded.item_id,
            credential_id = excluded.credential_id, rp_id = excluded.rp_id,
            rp_name = excluded.rp_name, user_handle = excluded.user_handle,
            user_name = excluded.user_name,
            encrypted_private_key = excluded.encrypted_private_key,
            private_key_nonce = excluded.private_key_nonce, sign_count = excluded.sign_count,
-           created_at = excluded.created_at, last_used_at = excluded.last_used_at,
-           deleted_at = excluded.deleted_at",
+           discoverable = excluded.discoverable,
+           created_at = excluded.created_at, updated_at = excluded.updated_at,
+           last_used_at = excluded.last_used_at, deleted_at = excluded.deleted_at",
         params![
             payload.id,
             payload.item_id,
@@ -969,7 +1086,9 @@ fn apply_passkey(
             key,
             nonce,
             payload.sign_count,
+            payload.discoverable,
             payload.created_at,
+            payload.updated_at.unwrap_or(payload.created_at),
             payload.last_used_at,
             payload.deleted_at,
         ],

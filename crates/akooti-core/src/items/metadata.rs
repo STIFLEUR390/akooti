@@ -85,9 +85,26 @@ pub(crate) fn set_secret(
     if field == SecretField::Password {
         archive_if_changed(&transaction, key, id, value, now)?;
     }
-    let encrypted = value
-        .map(|secret| encrypt_string(key, secret.expose(), &secret_field_aad(id, field.as_str())))
-        .transpose()?;
+    let (encrypted, totp_params) = if field == SecretField::Totp {
+        if let Some(raw) = value {
+            let parsed = crate::totp::parse_totp_input(raw.expose())?;
+            let cipher = encrypt_string(
+                key,
+                parsed.secret.expose(),
+                &secret_field_aad(id, field.as_str()),
+            )?;
+            (Some(cipher), parsed.params)
+        } else {
+            (None, crate::totp::TotpParams::default())
+        }
+    } else {
+        let cipher = value
+            .map(|secret| {
+                encrypt_string(key, secret.expose(), &secret_field_aad(id, field.as_str()))
+            })
+            .transpose()?;
+        (cipher, crate::totp::TotpParams::default())
+    };
     let ciphertext = encrypted.as_ref().map(|value| value.ciphertext.as_slice());
     let nonce = encrypted.as_ref().map(|value| value.nonce);
     if field == SecretField::Password {
@@ -99,6 +116,23 @@ pub(crate) fn set_secret(
                  WHERE id = ?1 AND deleted_at IS NULL"
             ),
             params![id, ciphertext, nonce, now, value.map(|_| now)],
+        )?;
+    } else if field == SecretField::Totp {
+        transaction.execute(
+            &format!(
+                "UPDATE vault_items SET {column} = ?2, {nonce_column} = ?3, updated_at = ?4,
+                   totp_algorithm = ?5, totp_digits = ?6, totp_period = ?7
+                 WHERE id = ?1 AND deleted_at IS NULL"
+            ),
+            params![
+                id,
+                ciphertext,
+                nonce,
+                now,
+                totp_params.algorithm.as_str(),
+                i64::from(totp_params.digits),
+                i64::from(totp_params.period),
+            ],
         )?;
     } else {
         transaction.execute(
@@ -162,6 +196,11 @@ fn replace_folders(
     folder_ids: &[String],
     now: i64,
 ) -> Result<(), VaultError> {
+    if folder_ids.is_empty() {
+        return Err(VaultError::InvalidInput(
+            "item must belong to at least one folder",
+        ));
+    }
     connection.execute("DELETE FROM item_folders WHERE item_id = ?1", [item_id])?;
     let mut seen = Vec::new();
     for folder_id in folder_ids {

@@ -91,6 +91,12 @@ fn password_history_only_archives_actual_changes() {
     third.folder_ids = item.folder_ids.clone();
     vault.update_item(&item.id, third).expect("third");
     assert_eq!(vault.password_history_count(&item.id).expect("count"), 2);
+    let history = vault.list_password_history(&item.id).expect("history list");
+    assert_eq!(history.len(), 2);
+    let latest_old = vault
+        .reveal_password_history(&item.id, &history[0].id)
+        .expect("reveal history");
+    assert!(matches!(latest_old.expose(), "first" | "second"));
 }
 
 #[test]

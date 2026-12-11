@@ -6,22 +6,63 @@
  * content script receives values it must inject. A value never travels back up
  * towards the popup, which is why no reply shape in here carries one.
  */
+import type { CloudStatus } from "./cloud/vault-fallback";
 import type { FormDetection } from "./dom/detect";
-import type { FillPayload, ItemSummary } from "./protocol";
+import type { UriMatchMode } from "./dom/match";
+import type { FillPayload, ItemSummary, PasskeySummary } from "./protocol";
+import type { TotpAlgorithm } from "./totp/qr-decoder";
 import type { CeremonyKind, CeremonyOptions } from "./webauthn/bridge";
 import type { PasskeyCredentialJson } from "./webauthn/credential";
+
+export interface Scanned2faPreview {
+  scanId: string;
+  source: "screenshot" | "region" | "dom_uri" | "dom_secret" | "dom_canvas" | "dom_svg" | "dom_img";
+  issuer: string | null;
+  account: string | null;
+  algorithm: TotpAlgorithm;
+  digits: 6 | 8;
+  period: number;
+  /** Masked preview (`JBSW••••3PXP`), never the raw secret. */
+  maskedSecret: string;
+}
 
 /** Requests the popup or a content script may send. */
 export type RuntimeRequest =
   | { type: "akooti:status" }
   | { type: "akooti:pair"; token: string; label?: string | null }
   | { type: "akooti:unpair" }
-  | { type: "akooti:search"; query: string }
-  | { type: "akooti:fill"; itemId: string }
-  | { type: "akooti:copy"; itemId: string; field: CopyField }
+  | { type: "akooti:search"; query: string; limit?: number }
+  | { type: "akooti:fill"; itemId: string; matchMode?: UriMatchMode }
+  | { type: "akooti:copy"; itemId: string; field: CopyField; matchMode?: UriMatchMode }
   | { type: "akooti:detect" }
   | { type: "akooti:capture" }
-  | { type: "akooti:passkey"; request: PasskeyRequest };
+  | { type: "akooti:passkey"; request: PasskeyRequest }
+  | {
+      type: "akooti:cloud-signin";
+      supabaseUrl: string;
+      anonKey: string;
+      email: string;
+      password: string;
+    }
+  | { type: "akooti:cloud-unlock"; masterPassword: string }
+  | { type: "akooti:cloud-lock" }
+  | { type: "akooti:cloud-disconnect" }
+  | { type: "akooti:cloud-sync" }
+  | { type: "akooti:scan-2fa"; method: "screenshot" | "region" | "dom" }
+  | { type: "akooti:pending-2fa" }
+  | { type: "akooti:dismiss-2fa" }
+  | {
+      type: "akooti:save-totp";
+      scanId?: string | null;
+      manualInput?: string | null;
+      itemId: string | null;
+      title: string | null;
+      username: string | null;
+    }
+  | {
+      type: "akooti:qr-crop-complete";
+      rect: { x: number; y: number; width: number; height: number; devicePixelRatio: number };
+    };
 
 /**
  * One WebAuthn ceremony relayed from a page.
@@ -36,6 +77,8 @@ export interface PasskeyRequest extends CeremonyOptions {
   origin: string;
   /** Relying party id, already checked against the origin. */
   rpId: string;
+  /** Chosen credential id from the discoverable account chooser prompt. */
+  selectedCredentialId?: string | null;
 }
 
 /** Field the user asked to copy. */
@@ -80,9 +123,22 @@ export type RuntimeReply =
       reason: string | null;
       credential: PasskeyCredentialJson | null;
     }
+  | { ok: true; kind: "cloud"; cloud: CloudStatus; itemCount?: number }
+  | {
+      ok: true;
+      kind: "scan2fa";
+      startedRegion?: boolean;
+      candidates: Scanned2faPreview[];
+      origin: string | null;
+      error?: string | null;
+    }
+  | { ok: true; kind: "savedTotp"; item: ItemSummary }
   | { ok: false; kind: "error"; code: RuntimeErrorCode; message: string };
 
-/** Everything the popup shows about the pairing and the daemon. */
+/** Active communication mode between extension and vault. */
+export type VaultTransportMode = "daemon" | "supabase" | "none";
+
+/** Everything the popup shows about the pairing, daemon, and Supabase fallback. */
 export interface ExtensionStatus {
   paired: boolean;
   maskedToken: string | null;
@@ -91,6 +147,10 @@ export interface ExtensionStatus {
   daemon: { vaultUnlocked: boolean; capabilities: string[] } | null;
   /** Reason the daemon is unreachable, when it is. */
   daemonError: string | null;
+  /** Cloud fallback state (optional). */
+  cloud: CloudStatus;
+  /** Which transport serves requests right now. */
+  activeMode: VaultTransportMode;
 }
 
 /** Non-revealing result of a fill. */
@@ -138,7 +198,15 @@ export type ContentRequest =
       payload: FillPayload;
     }
   | { type: "akooti:inspect"; mode: "detect" }
-  | { type: "akooti:inspect"; mode: "capture" };
+  | { type: "akooti:inspect"; mode: "capture" }
+  | { type: "akooti:scan-dom-2fa" }
+  | { type: "akooti:start-qr-crop" }
+  | {
+      type: "akooti:passkey-choose";
+      rpId: string;
+      rpName: string;
+      passkeys: PasskeySummary[];
+    };
 
 /** What the content script answers. */
 export type ContentReply =
@@ -146,7 +214,25 @@ export type ContentReply =
   | { ok: true; kind: "clipboard"; field: CopyField }
   | { ok: true; kind: "detect"; detection: FormDetection; origin: string }
   | { ok: true; kind: "capture"; report: CaptureReport }
-  | { ok: false; code: "no_form" | "unsupported_page" | "internal"; message: string };
+  | {
+      ok: true;
+      kind: "dom2fa";
+      origin: string;
+      candidates: Array<{
+        source: "dom_uri" | "dom_secret" | "dom_canvas" | "dom_svg" | "dom_img";
+        rawValue: string;
+        issuer: string | null;
+        account: string | null;
+        secret: string;
+      }>;
+    }
+  | { ok: true; kind: "qrCropStarted" }
+  | { ok: true; kind: "passkeyChoice"; credentialId: string | null }
+  | {
+      ok: false;
+      code: "no_form" | "unsupported_page" | "clipboard_denied" | "internal";
+      message: string;
+    };
 
 /** Whether a message is a command for a content script. */
 export function isContentRequest(value: unknown): value is ContentRequest {
@@ -154,5 +240,11 @@ export function isContentRequest(value: unknown): value is ContentRequest {
     return false;
   }
   const candidate = value as { type?: unknown };
-  return candidate.type === "akooti:inject" || candidate.type === "akooti:inspect";
+  return (
+    candidate.type === "akooti:inject" ||
+    candidate.type === "akooti:inspect" ||
+    candidate.type === "akooti:scan-dom-2fa" ||
+    candidate.type === "akooti:start-qr-crop" ||
+    candidate.type === "akooti:passkey-choose"
+  );
 }

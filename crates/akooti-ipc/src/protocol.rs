@@ -7,6 +7,39 @@
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+/// Secret string transported only for paired native-host extension requests.
+///
+/// Zeroized on drop and redacted in `Debug`.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(transparent)]
+pub struct SecretInput(Zeroizing<String>);
+
+impl SecretInput {
+    /// Wraps a secret string.
+    #[must_use]
+    pub fn new(value: String) -> Self {
+        Self(Zeroizing::new(value))
+    }
+
+    /// Exposes the secret for local daemon processing.
+    #[must_use]
+    pub fn expose(&self) -> &str {
+        self.0.as_str()
+    }
+}
+
+impl std::fmt::Debug for SecretInput {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("[REDACTED]")
+    }
+}
+
+impl From<String> for SecretInput {
+    fn from(value: String) -> Self {
+        Self::new(value)
+    }
+}
+
 /// Protocol version.
 ///
 /// History: `1` was the first shipped shape (variant names camelCase, variant
@@ -72,6 +105,9 @@ pub enum Request {
         selectors: Option<SelectorOverride>,
         /// What the extension will do: `fill` or `clipboard` (audit only).
         target: Option<String>,
+        /// Allow registrable-domain matching in addition to exact host matching.
+        #[serde(default)]
+        allow_domain_match: bool,
     },
     /// WebAuthn registration served by the vault (`navigator.credentials.create`).
     ///
@@ -94,6 +130,12 @@ pub enum Request {
         user_name: String,
         /// Challenge to echo in `clientDataJSON`, base64url.
         challenge: String,
+        /// Existing credential ids excluded by the relying party, base64url.
+        #[serde(default)]
+        exclude_credentials: Vec<String>,
+        /// Whether this passkey is a discoverable/resident credential.
+        #[serde(default)]
+        discoverable: bool,
     },
     /// WebAuthn assertion served by the vault (`navigator.credentials.get`).
     VaultPasskeyAssert {
@@ -107,6 +149,36 @@ pub enum Request {
         challenge: String,
         /// Credential ids the relying party accepts, base64url.
         allow_credentials: Vec<String>,
+        /// Explicitly chosen credential id when `allow_credentials` is empty (discoverable flow).
+        #[serde(default)]
+        selected_credential_id: Option<String>,
+    },
+    /// Lists non-secret passkey metadata matching a relying party (extension-only).
+    VaultPasskeyList {
+        /// Presented token secret.
+        token: String,
+        /// Origin of the page asking, in serialized form.
+        origin: String,
+        /// Relying party id; must belong to `origin`.
+        rp_id: String,
+    },
+    /// Saves a scanned or entered TOTP seed/URI to an existing or new login item (extension-only).
+    VaultSaveTotp {
+        /// Presented token secret.
+        token: String,
+        /// Existing item to update, or `None` to create a new login item for `origin`.
+        #[serde(default)]
+        item_id: Option<String>,
+        /// Origin of the site the 2FA secret belongs to.
+        origin: String,
+        /// Optional title when creating a new item.
+        #[serde(default)]
+        title: Option<String>,
+        /// Optional username when creating a new item.
+        #[serde(default)]
+        username: Option<String>,
+        /// `otpauth://totp/...` URI or Base32 secret.
+        totp_input: SecretInput,
     },
     /// Selector-based fill through a CDP endpoint.
     VaultCdpAutofill {
@@ -221,6 +293,16 @@ pub enum ResponseBody {
     PasskeyRegistration(PasskeyCredential),
     /// Signature produced by an assertion ceremony.
     PasskeyAssertion(PasskeySignature),
+    /// Non-secret passkey metadata matching a relying party.
+    PasskeyList {
+        /// Matching passkeys (public metadata only).
+        passkeys: Vec<PasskeySummary>,
+    },
+    /// Item updated or created after saving a 2FA seed.
+    SavedTotp {
+        /// Resulting item summary (metadata only).
+        item: ItemSummary,
+    },
     /// Ephemeral account creation.
     Created {
         /// Identifier of the created item.
@@ -267,6 +349,42 @@ pub struct VaultStatus {
     pub expires_at: Option<i64>,
 }
 
+/// Additional URI rule carried on an item summary (never a secret).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ItemUriSummary {
+    /// URI or regex rule.
+    pub uri: String,
+    /// Match rule (`domain`, `host`, `starts_with`, `exact`, `regex`).
+    pub match_type: String,
+}
+
+/// Public passkey metadata returned for browser chooser prompts (no private key).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasskeySummary {
+    /// Internal passkey id.
+    pub id: String,
+    /// Credential id, base64url.
+    pub credential_id: String,
+    /// Relying party id.
+    pub rp_id: String,
+    /// Relying party display name.
+    pub rp_name: String,
+    /// Account handle, base64url.
+    pub user_handle: String,
+    /// Account display name.
+    pub user_name: String,
+    /// Linked vault item id, when attached.
+    pub item_id: Option<String>,
+    /// Whether this credential is discoverable.
+    pub discoverable: bool,
+    /// Creation timestamp (Unix seconds).
+    pub created_at: i64,
+    /// Last assertion timestamp (Unix seconds).
+    pub last_used_at: Option<i64>,
+}
+
 /// Metadata returned by a search: no secret of any kind.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -283,6 +401,9 @@ pub struct ItemSummary {
     pub username: Option<String>,
     /// Folders the item belongs to.
     pub folder_ids: Vec<String>,
+    /// Additional URIs and match rules for subdomain/domain filtering.
+    #[serde(default)]
+    pub uris: Vec<ItemUriSummary>,
     /// Whether a TOTP seed exists (presence only).
     pub has_totp: bool,
     /// Expiry in Unix seconds.
@@ -504,6 +625,7 @@ mod tests {
                 ..SelectorOverride::default()
             }),
             target: Some("fill".to_owned()),
+            allow_domain_match: false,
         };
         let encoded: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&request).expect("encode"))
@@ -522,6 +644,7 @@ mod tests {
                     "submit": null,
                 },
                 "target": "fill",
+                "allowDomainMatch": false,
             })
         );
 
@@ -572,6 +695,8 @@ mod tests {
             user_handle: "BwcHBwc".to_owned(),
             user_name: "user@example.test".to_owned(),
             challenge: "AQID".to_owned(),
+            exclude_credentials: Vec::new(),
+            discoverable: true,
         };
         let encoded: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&request).expect("encode"))
@@ -587,6 +712,8 @@ mod tests {
                 "userHandle": "BwcHBwc",
                 "userName": "user@example.test",
                 "challenge": "AQID",
+                "excludeCredentials": [],
+                "discoverable": true,
             })
         );
 
@@ -596,6 +723,7 @@ mod tests {
             rp_id: "example.test".to_owned(),
             challenge: "AQID".to_owned(),
             allow_credentials: vec!["BwcHBwc".to_owned()],
+            selected_credential_id: None,
         };
         let encoded: serde_json::Value =
             serde_json::from_str(&serde_json::to_string(&assert).expect("encode")).expect("decode");
@@ -647,5 +775,20 @@ mod tests {
         let rendered = format!("{signature:?}");
         assert!(rendered.contains("BwcHBwc"));
         assert!(!rendered.to_lowercase().contains("private"));
+    }
+
+    #[test]
+    fn secret_input_redacts_debug_output() {
+        let save = Request::VaultSaveTotp {
+            token: "ak_mcp_probe".to_owned(),
+            item_id: None,
+            origin: "https://example.test".to_owned(),
+            title: None,
+            username: None,
+            totp_input: super::SecretInput::new("JBSWY3DPEHPK3PXP".to_owned()),
+        };
+        let dbg = format!("{save:?}");
+        assert!(dbg.contains("[REDACTED]"));
+        assert!(!dbg.contains("JBSWY3DPEHPK3PXP"));
     }
 }

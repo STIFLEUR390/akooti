@@ -8,10 +8,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 
-use akooti_core::{SyncSession, SyncSettings};
+use akooti_core::{SyncSession, SyncSettings, VaultError};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, State};
 
+use crate::dto::FolderDto;
 use crate::error::CommandError;
 use crate::sync::client::SupabaseClient;
 use crate::sync::realtime::{self, RealtimeConfig};
@@ -25,7 +26,16 @@ pub const STATUS_EVENT: &str = "sync:status";
 #[derive(Debug, Default)]
 pub struct SyncState {
     stop: Arc<AtomicBool>,
+    running: Arc<AtomicBool>,
     handle: Mutex<Option<JoinHandle<()>>>,
+}
+
+struct SyncRunGuard<'a>(&'a AtomicBool);
+
+impl Drop for SyncRunGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
 }
 
 impl SyncState {
@@ -64,6 +74,8 @@ impl SyncState {
         ) else {
             return;
         };
+        let token_url = base_url.clone();
+        let token_anon = anon_key.clone();
         let config = RealtimeConfig {
             base_url,
             anon_key,
@@ -71,15 +83,23 @@ impl SyncState {
             user_id,
         };
         let stop = Arc::clone(&self.stop);
+        let running = Arc::clone(&self.running);
         let app = app.clone();
+        let runtime_for_token = Arc::clone(runtime);
         let runtime = Arc::clone(runtime);
-        let state = Arc::new(SyncRunContext {
-            running: AtomicBool::new(false),
-        });
         let handle = std::thread::spawn(move || {
-            realtime::run(&config, &stop, &|| {
-                run_background(&app, &runtime, &state, false);
-            });
+            realtime::run(
+                &config,
+                &stop,
+                &|| {
+                    ensure_session(&runtime_for_token, &token_url, &token_anon, false)
+                        .ok()
+                        .map(|fresh| fresh.access_token)
+                },
+                &|| {
+                    run_background(&app, &runtime, &running, false);
+                },
+            );
         });
         if let Ok(mut slot) = self.handle.lock() {
             *slot = Some(handle);
@@ -87,10 +107,15 @@ impl SyncState {
     }
 }
 
-/// Per-run guard, kept out of `SyncState` so the Realtime thread owns it.
-#[derive(Debug)]
-struct SyncRunContext {
-    running: AtomicBool,
+/// Restores a vault from a remote Supabase project on a new device.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SyncRestoreInput {
+    pub supabase_url: String,
+    pub anon_key: String,
+    pub email: String,
+    pub supabase_password: String,
+    pub master_password: String,
 }
 
 /// Sync configuration and its last outcome, as displayed by the UI.
@@ -354,6 +379,64 @@ pub fn sync_disconnect(
     })
 }
 
+/// Restores an existing remote vault from Supabase onto a new device and leaves it unlocked.
+#[tauri::command(async)]
+pub fn sync_restore_vault(
+    app: AppHandle,
+    state: State<'_, Arc<SyncState>>,
+    runtime: State<'_, Arc<VaultRuntime>>,
+    input: SyncRestoreInput,
+) -> Result<Vec<FolderDto>, CommandError> {
+    if runtime.is_initialized() {
+        return Err(CommandError::new(
+            "vault_exists",
+            "Un coffre existe déjà sur cet appareil.",
+        ));
+    }
+    let sign_in = SupabaseClient::sign_in(
+        &input.supabase_url,
+        &input.anon_key,
+        &input.email,
+        &input.supabase_password,
+    )?;
+    let client = SupabaseClient::new(
+        &input.supabase_url,
+        &input.anon_key,
+        &sign_in.session.access_token,
+    );
+    let envelope = client.fetch_envelope(&sign_in.user_id)?.ok_or_else(|| {
+        CommandError::new(
+            "sync_not_found",
+            "Aucun coffre distant n'a été trouvé sur ce projet Supabase.",
+        )
+    })?;
+    match runtime.restore_from_envelope(&input.master_password, &envelope) {
+        Ok(()) => {}
+        Err(VaultError::InvalidCredentials) | Err(VaultError::Crypto) => {
+            return Err(CommandError::new(
+                "invalid_credentials",
+                "Mot de passe maître incorrect pour ce coffre distant.",
+            ));
+        }
+        Err(error) => return Err(error.into()),
+    }
+    runtime.with_vault_mut(|vault| {
+        vault.configure_sync(
+            true,
+            Some(&input.supabase_url),
+            Some(&input.anon_key),
+            Some(&sign_in.user_id),
+        )?;
+        vault.save_sync_session(&sign_in.session)?;
+        Ok(())
+    })?;
+    let _ = run_once(&app, &state, runtime.inner(), true)?;
+    state.ensure_realtime(&app, runtime.inner());
+    runtime.touch();
+    let folders = runtime.with_vault(|vault| vault.list_folders(false))?;
+    Ok(folders.into_iter().map(Into::into).collect())
+}
+
 /// Runs one push + pull cycle now.
 ///
 /// # Errors
@@ -362,10 +445,11 @@ pub fn sync_disconnect(
 #[tauri::command(async)]
 pub fn sync_now(
     app: AppHandle,
+    state: State<'_, Arc<SyncState>>,
     runtime: State<'_, Arc<VaultRuntime>>,
 ) -> Result<SyncRunDto, CommandError> {
     runtime.touch();
-    run_once(&app, runtime.inner(), false)
+    run_once(&app, &state, runtime.inner(), false)
 }
 
 /// Pulls every record again (after a missed delta) then applies it.
@@ -376,17 +460,26 @@ pub fn sync_now(
 #[tauri::command(async)]
 pub fn sync_resync(
     app: AppHandle,
+    state: State<'_, Arc<SyncState>>,
     runtime: State<'_, Arc<VaultRuntime>>,
 ) -> Result<SyncRunDto, CommandError> {
     runtime.touch();
-    run_once(&app, runtime.inner(), true)
+    run_once(&app, &state, runtime.inner(), true)
 }
 
 fn run_once(
     app: &AppHandle,
+    state: &Arc<SyncState>,
     runtime: &Arc<VaultRuntime>,
     full: bool,
 ) -> Result<SyncRunDto, CommandError> {
+    if state.running.swap(true, Ordering::SeqCst) {
+        return Err(CommandError::new(
+            "sync_busy",
+            "Une synchronisation est déjà en cours.",
+        ));
+    }
+    let _guard = SyncRunGuard(&state.running);
     let run = perform_sync(runtime, full, true)?;
     let _ = app.emit(
         STATUS_EVENT,
@@ -403,17 +496,13 @@ fn run_once(
     Ok(run)
 }
 
-fn run_background(
-    app: &AppHandle,
-    runtime: &Arc<VaultRuntime>,
-    context: &SyncRunContext,
-    full: bool,
-) {
-    if context.running.swap(true, Ordering::SeqCst) {
+fn run_background(app: &AppHandle, runtime: &Arc<VaultRuntime>, running: &AtomicBool, full: bool) {
+    if running.swap(true, Ordering::SeqCst) {
         return;
     }
+    let _guard = SyncRunGuard(running);
     let result = perform_sync(runtime, full, false);
-    context.running.store(false, Ordering::SeqCst);
+    drop(_guard);
     let event = match result {
         Ok(run) => StatusEvent {
             status: "success",

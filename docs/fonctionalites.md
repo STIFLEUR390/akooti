@@ -27,12 +27,12 @@ Il fait foi pour arbitrer « est-ce déjà là ? » ; la technique est dans
 | Dossiers système                  | `Personnel`, `Dev Local`, `Agents & MCP` créés à l'initialisation, non supprimables et non renommables     | ✅     |
 | Champs d'une entrée               | Titre, URL principale, identifiant, mot de passe, graine TOTP, notes, champs personnalisés, URI multiples, favori | ✅ |
 | Sélecteurs DOM mémorisés          | `username`, `password`, `totp`, `submit` stockés sur l'entrée et réutilisés par l'injection                | ✅     |
-| Historique des mots de passe      | Versions précédentes conservées chiffrées, écrites seulement en cas de changement réel                     | ✅     |
+| Historique des mots de passe      | Versions précédentes conservées chiffrées, écrites seulement en cas de changement réel, révélation 30 s  | ✅     |
 | Comptes de test éphémères (TTL)   | `expires_at` sur l'entrée, purge automatique des comptes créés par un agent                                | ✅     |
-| Double authentification (TOTP)    | Codes à 6 chiffres, pas de 30 s, SHA-1/SHA-256, affichage temps réel et copie rapide                       | ✅     |
+| Double authentification (TOTP)    | `otpauth://` et Base32, 6/8 chiffres, SHA-1/SHA-256/SHA-512, pas personnalisé, QR local SVG (30 s)        | ✅     |
 | Déverrouillage biométrique        | Trait d'union présent, aucun fournisseur branché ; l'interface masque le contrôle                          | ⚠️ [ADR 0005](./adr/0005-biometrie-deverrouillage.md) |
 | Verrouillage automatique          | Après 15 minutes d'inactivité, mise en veille ou action explicite ; la clé est effacée                     | ✅     |
-| Passkeys (WebAuthn / FIDO2)       | Cérémonies servies par le coffre : credential ES256 (P-256) créé puis signé à la demande, clé privée chiffrée, `fmt: "none"`, drapeau `UP` seul | ✅ soumis aux limites ci-dessous, [ADR 0008](./adr/0008-extension-native-messaging.md) |
+| Passkeys (WebAuthn / FIDO2)       | Credentials ES256 (P-256), découvrables avec sélecteur de compte, gestion desktop, `fmt: "none"`, `UV=0`   | ✅ [ADR 0008](./adr/0008-extension-native-messaging.md) |
 
 ## 3. Routage intelligent
 
@@ -103,13 +103,15 @@ service worker est le seul processus qui parle au pont natif
 
 | Fonction                        | Comportement attendu                                                                                  | Statut |
 | ------------------------------- | ----------------------------------------------------------------------------------------------------- | ------ |
-| Appairage                       | Jeton créé dans **Accès IA** (`read_metadata` + `blind_fill`), collé dans la popup, vérifié avant d'être stocké, affiché masqué | ✅ |
-| Recherche                       | Métadonnées seules, limitées aux dossiers du jeton ; une requête par validation, pas par frappe        | ✅     |
+| Appairage & secours Supabase    | Mode hybride : Native Messaging prioritaire + relais Supabase E2EE en RAM (Argon2id + XChaCha20, verrouillage 15 min) | ✅ |
+| Filtrage sous-domaine / domaine | Bascule dans la popup (`Sous-domaine` vs `Domaine` eTLD+1) sur `primaryUrl` et `uris`                 | ✅ |
+| Scan QR & secret 2FA (TOTP)     | Capture d'écran complète, sélection interactive de zone, extraction DOM JS, ou saisie Base32/`otpauth://` | ✅ |
+| Recherche                       | Métadonnées seules, limitées aux dossiers du jeton ; jusqu'à 500 entrées                              | ✅     |
 | Remplissage aveugle             | Détection du formulaire, sélecteurs de l'entrée puis heuristiques, injection par le setter natif + `input`/`change`/`blur` | ✅ |
 | Copie de secret                 | Identifiant, mot de passe ou code TOTP copié dans l'onglet actif, effacé du presse-papiers après 30 s   | ✅     |
 | Capture de sélecteurs           | Sélecteurs stables affichés dans la popup, à coller dans l'entrée ; l'extension n'écrit jamais le coffre | ✅     |
 | État affiché                    | Coffre déverrouillé / verrouillé / application fermée, jeton masqué, bouton « Dissocier »              | ✅     |
-| Interception WebAuthn           | `navigator.credentials.create`/`get` remplacés dans le monde MAIN, nonce de page, cérémonie servie par le coffre, repli systématique sur l'authentificateur du navigateur | ✅ |
+| Interception WebAuthn           | `navigator.credentials.create`/`get` (y compris découvrables via sélecteur Shadow DOM), repli navigateur si `UV=required` | ✅ |
 | Enregistrement du pont          | `akooti native-register` écrit le manifeste par navigateur (`--check`, `--uninstall`, réparation)       | ✅     |
 | Safari                          | Cible WXT, non construite ni testée                                                                    | 🧭     |
 | Windows                         | Manifeste dans le registre, différé avec le named pipe                                                 | 🧭 [ADR 0006](./adr/0006-transport-ipc-socket-unix.md) |

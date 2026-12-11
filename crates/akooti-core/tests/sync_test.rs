@@ -144,3 +144,58 @@ fn a_tampered_record_is_refused() {
     tampered.id = "00000000-0000-4000-8000-00000000dead".to_owned();
     assert!(vault.apply_sync_records(&[tampered]).is_err());
 }
+
+#[test]
+fn restore_from_envelope_and_folder_removal_sync() {
+    use akooti_core::{DEV_LOCAL_FOLDER_ID, PERSONAL_FOLDER_ID, SecretField, VaultPaths};
+
+    let (temp, paths) = fixture();
+    let mut device_a = Vault::create(&paths, "master-password").expect("create");
+    let mut draft = item_draft("Dual Folder", "s3cr3t", "https://example.test");
+    draft.folder_ids = vec![
+        PERSONAL_FOLDER_ID.to_owned(),
+        DEV_LOCAL_FOLDER_ID.to_owned(),
+    ];
+    draft.totp_secret = Some(akooti_core::SecretString::new(
+        "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&algorithm=SHA512&digits=8&period=60"
+            .to_owned(),
+    ));
+    let item = device_a.create_item(draft).expect("item");
+
+    let envelope = device_a.sync_envelope().expect("envelope");
+    let device_b_paths = VaultPaths::under_app_data(&temp.path().join("device-b"));
+    assert!(Vault::restore_from_envelope(&device_b_paths, "wrong-password", &envelope).is_err());
+    let mut device_b = Vault::restore_from_envelope(&device_b_paths, "master-password", &envelope)
+        .expect("restore");
+    device_b
+        .apply_sync_records(&device_a.sync_records().expect("records"))
+        .expect("apply initial");
+
+    let synced_item = device_b.get_item(&item.id).expect("synced item");
+    assert_eq!(synced_item.folder_ids.len(), 2);
+    let params = device_b.totp_params(&item.id).expect("totp params");
+    assert_eq!(params.digits, 8);
+    assert_eq!(params.period, 60);
+
+    // Ensure removing a folder on device A propagates as a folder deletion on device B.
+    device_a
+        .remove_item_from_folder(&item.id, DEV_LOCAL_FOLDER_ID)
+        .expect("remove folder");
+    // Ensure removing the last folder is refused.
+    assert!(
+        device_a
+            .remove_item_from_folder(&item.id, PERSONAL_FOLDER_ID)
+            .is_err()
+    );
+
+    device_b
+        .apply_sync_records(&device_a.sync_records().expect("records after removal"))
+        .expect("apply removal");
+    let updated = device_b.get_item(&item.id).expect("updated item");
+    assert_eq!(updated.folder_ids, vec![PERSONAL_FOLDER_ID.to_owned()]);
+    assert!(
+        device_b
+            .reveal_secret(&item.id, SecretField::Password, None)
+            .is_ok()
+    );
+}

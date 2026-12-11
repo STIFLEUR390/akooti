@@ -82,9 +82,12 @@ git push origin v1.0.0
 ```
 
 Le workflow [`.github/workflows/release.yml`](../.github/workflows/release.yml)
-construit Linux / macOS (Intel + ARM) / Windows, signe avec les secrets quand ils
-existent, et ouvre une **release draft** avec les bundles et `latest.json`.
-Relire la draft, vérifier les artefacts, publier.
+exécute d'abord un job `verify` complet (Rust `fmt`, `clippy`, `cargo test --workspace`
+et JS `lint`, `format:check`, `typecheck`, `bun test`, `bun run build`), puis
+construit Linux / macOS (Intel + ARM), signe avec les secrets quand ils existent,
+empaquette les extensions navigateur Chrome MV3 / Firefox MV2 avec leurs sommes
+`SHA256SUMS-extensions.txt`, et **publie directement la release GitHub** sur tout
+tag `v*` (un lancement manuel via `workflow_dispatch` reste en brouillon).
 
 Sans secrets de signature, la CI produit des bundles **non signés** : utile pour
 un test, jamais pour une release publique.

@@ -54,6 +54,7 @@ export function ItemFormModal({
   const [primaryUrl, setPrimaryUrl] = useState(item?.primaryUrl ?? "");
   const [username, setUsername] = useState(item?.username ?? "");
   const [password, setPassword] = useState("");
+  const [totpSecret, setTotpSecret] = useState("");
   const [favorite, setFavorite] = useState(item?.favorite ?? false);
   const [folderIds, setFolderIds] = useState<string[]>(
     item?.folderIds ?? (defaultFolderId ? [defaultFolderId] : []),
@@ -138,7 +139,12 @@ export function ItemFormModal({
           primaryUrl: primaryUrl.trim() || null,
           username: username.trim() || null,
           password: password.length > 0 ? password : null,
-          totpSecret: null,
+          totpSecret:
+            totpSecret.trim().length > 0
+              ? totpSecret.trim().toLowerCase().startsWith("otpauth://")
+                ? totpSecret.trim()
+                : totpSecret.trim().toUpperCase()
+              : null,
           notes: null,
           selectors,
           favorite,
@@ -235,6 +241,20 @@ export function ItemFormModal({
               <PasswordStrength score={strength.score} hint={`${strength.entropyBits} bits`} />
             ) : null}
           </div>
+        ) : null}
+
+        {!editing ? (
+          <label className="field">
+            <span className="field__label">Secret ou URI TOTP (optionnel)</span>
+            <input
+              type="password"
+              value={totpSecret}
+              onChange={(event) => setTotpSecret(event.target.value)}
+              placeholder="Base32 ou otpauth://totp/..."
+              autoComplete="off"
+              spellCheck={false}
+            />
+          </label>
         ) : null}
 
         <fieldset className="fieldset">

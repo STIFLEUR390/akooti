@@ -22,6 +22,9 @@ export function creationOptions(options?: CredentialCreationOptions): CeremonyOp
   if (!publicKey || publicKey.challenge === undefined) {
     return null;
   }
+  const excluded = (publicKey.excludeCredentials ?? []).map((credential) =>
+    encodeBase64Url(toBytes(credential.id)),
+  );
   return {
     rpId: publicKey.rp?.id ?? null,
     rpName: publicKey.rp?.name ?? null,
@@ -30,9 +33,11 @@ export function creationOptions(options?: CredentialCreationOptions): CeremonyOp
     challenge: encodeBase64Url(toBytes(publicKey.challenge)),
     // A registration lists no credential: the vault mints a new one.
     allowCredentials: [],
+    ...(excluded.length > 0 ? { excludeCredentials: excluded } : {}),
     userVerification: publicKey.authenticatorSelection?.userVerification ?? null,
     residentKey:
       publicKey.authenticatorSelection?.residentKey === "required" ||
+      publicKey.authenticatorSelection?.residentKey === "preferred" ||
       publicKey.authenticatorSelection?.requireResidentKey === true,
   };
 }

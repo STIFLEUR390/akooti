@@ -112,10 +112,8 @@ describe("what this build cannot serve", () => {
     expect(unsupportedCeremony(ceremony({ userVerification: "discouraged" }))).toBeNull();
   });
 
-  test("a discoverable credential goes to the browser", () => {
-    // There is no account chooser on the daemon side: an assertion without a
-    // listed credential cannot be answered, so promising one would be a lie.
-    expect(unsupportedCeremony(ceremony({ residentKey: true }))).toContain("discoverable");
+  test("discoverable credentials are supported with account chooser confirmation", () => {
+    expect(unsupportedCeremony(ceremony({ residentKey: true }))).toBeNull();
     expect(unsupportedCeremony(ceremony())).toBeNull();
   });
 });

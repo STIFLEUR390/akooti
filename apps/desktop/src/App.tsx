@@ -133,6 +133,22 @@ export function App() {
               return null;
             }
           }}
+          onRestoreFromSupabase={async (input) => {
+            setBusy(true);
+            setError(null);
+            try {
+              await api.syncRestoreVault(input);
+              setPhase("unlocked");
+              setHasVault(true);
+              success("Coffre restauré depuis Supabase et synchronisé.");
+              return true;
+            } catch (caught) {
+              setError(toIpcError(caught).message);
+              return false;
+            } finally {
+              setBusy(false);
+            }
+          }}
         />
         <Toasts toasts={toasts} onDismiss={dismiss} />
       </>

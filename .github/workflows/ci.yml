@@ -130,3 +130,42 @@ jobs:
 
       - name: Build desktop bundle
         run: bun run tauri build --no-bundle
+
+  extension:
+    name: Browser extensions (Chrome MV3 & Firefox MV2)
+    runs-on: ubuntu-latest
+    needs: [js]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun install
+        uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Build & package Chrome MV3 extension
+        run: |
+          bun run --filter @akooti/extension build
+          bun run --filter @akooti/extension zip
+
+      - name: Build & package Firefox MV2 extension
+        run: |
+          bun run --filter @akooti/extension build:firefox
+          bun run --filter @akooti/extension zip:firefox
+
+      - name: Upload packaged extensions
+        uses: actions/upload-artifact@v4
+        with:
+          name: akooti-extensions
+          path: apps/extension/.output/*.zip
+          retention-days: 14

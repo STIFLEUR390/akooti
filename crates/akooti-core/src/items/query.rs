@@ -118,6 +118,16 @@ pub(crate) fn remove_from_folder(
     item_id: &str,
     folder_id: &str,
 ) -> Result<(), VaultError> {
+    let count: i64 = connection.query_row(
+        "SELECT COUNT(*) FROM item_folders WHERE item_id = ?1",
+        [item_id],
+        |row| row.get(0),
+    )?;
+    if count <= 1 {
+        return Err(VaultError::InvalidInput(
+            "item must belong to at least one folder",
+        ));
+    }
     connection.execute(
         "DELETE FROM item_folders WHERE item_id = ?1 AND folder_id = ?2",
         params![item_id, folder_id],

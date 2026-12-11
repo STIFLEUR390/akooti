@@ -1,6 +1,6 @@
-import { useCallback, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { VaultItem } from "@akooti/shared";
+import type { PasskeyInfo, PasswordHistoryEntry, VaultItem } from "@akooti/shared";
 
 import { GeneratorModal } from "../components/GeneratorModal";
 import { Icon } from "../components/Icons";
@@ -22,6 +22,7 @@ import { toIpcError } from "../lib/ipc";
 import { HealthPage } from "./HealthPage";
 import { ImportPage } from "./ImportPage";
 import { McpPage } from "./McpPage";
+import { PasskeysPage } from "./PasskeysPage";
 import { RoutingPage } from "./RoutingPage";
 import { SyncPage } from "./SyncPage";
 
@@ -77,6 +78,13 @@ export function VaultPage({
   const vault = useVaultData(api, notices, onLock);
   const secrets = useSecretReveal(api, notices);
   const [modal, setModal] = useState<ModalState>({ kind: "none" });
+  const [sharedFolderIds, setSharedFolderIds] = useState<ReadonlySet<string>>(EMPTY_SET);
+  const [itemPasskeys, setItemPasskeys] = useState<PasskeyInfo[]>([]);
+  const [passwordHistory, setPasswordHistory] = useState<PasswordHistoryEntry[]>([]);
+  const [revealedHistory, setRevealedHistory] = useState<{ id: string; value: string } | null>(
+    null,
+  );
+  const historyTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [guideOpen, setGuideOpen] = useState(() => {
     if (typeof localStorage === "undefined") {
       return false;
@@ -87,6 +95,63 @@ export function VaultPage({
 
   const selected = vault.selected;
   const totp = useTotp(api, selected?.id ?? null, Boolean(selected?.hasTotp));
+
+  const hideHistory = useCallback(() => {
+    if (historyTimerRef.current !== null) {
+      clearTimeout(historyTimerRef.current);
+      historyTimerRef.current = null;
+    }
+    setRevealedHistory(null);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    api
+      .listMcpTokens()
+      .then((tokens) => {
+        if (!active) {
+          return;
+        }
+        const shared = new Set<string>();
+        for (const token of tokens) {
+          if (token.active) {
+            for (const folderId of token.folderIds) {
+              shared.add(folderId);
+            }
+          }
+        }
+        setSharedFolderIds(shared);
+      })
+      .catch(() => setSharedFolderIds(EMPTY_SET));
+    return () => {
+      active = false;
+    };
+  }, [api, vault.screen]);
+
+  useEffect(() => {
+    hideHistory();
+    setPasswordHistory([]);
+    if (!selected) {
+      setItemPasskeys([]);
+      return;
+    }
+    let active = true;
+    api
+      .listPasskeys(selected.id)
+      .then((list) => {
+        if (active) {
+          setItemPasskeys(list);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          setItemPasskeys([]);
+        }
+      });
+    return () => {
+      active = false;
+    };
+  }, [api, hideHistory, selected]);
 
   const counts = useMemo(() => {
     const result: Record<string, number> = {};
@@ -174,7 +239,7 @@ export function VaultPage({
         onLock={onLock}
         buildInfo={buildInfo}
         autoLockMinutes={autoLockMinutes}
-        sharedFolderIds={EMPTY_SET}
+        sharedFolderIds={sharedFolderIds}
         onOpenGuide={() => setGuideOpen(true)}
         onCheckUpdate={() => {
           void (async () => {
@@ -230,6 +295,40 @@ export function VaultPage({
                 }}
                 totpCode={totp.code}
                 totpSeconds={totp.seconds}
+                totpPeriod={totp.period}
+                totpDigits={totp.digits}
+                totpAlgorithm={totp.algorithm}
+                passkeys={itemPasskeys}
+                onUnlinkPasskey={(passkeyId) => {
+                  void api
+                    .linkPasskeyToItem(passkeyId, null)
+                    .then(() => {
+                      setItemPasskeys((current) => current.filter((pk) => pk.id !== passkeyId));
+                      notices.success("Passkey déliée.");
+                    })
+                    .catch((err) => notices.failure(toIpcError(err).message));
+                }}
+                onOpenPasskeys={() => vault.setScreen("passkeys")}
+                passwordHistory={passwordHistory}
+                revealedHistoryId={revealedHistory?.id ?? null}
+                revealedHistoryValue={revealedHistory?.value ?? null}
+                onLoadHistory={() => {
+                  void api
+                    .listPasswordHistory(selected.id)
+                    .then(setPasswordHistory)
+                    .catch((err) => notices.failure(toIpcError(err).message));
+                }}
+                onRevealHistory={(historyId) => {
+                  void api
+                    .revealPasswordHistory(selected.id, historyId)
+                    .then((revealed) => {
+                      hideHistory();
+                      setRevealedHistory({ id: historyId, value: revealed.value });
+                      historyTimerRef.current = setTimeout(hideHistory, 30_000);
+                    })
+                    .catch((err) => notices.failure(toIpcError(err).message));
+                }}
+                onHideHistory={hideHistory}
                 onEdit={() => setModal({ kind: "edit", item: selected })}
                 onEditSecrets={() => setModal({ kind: "secrets", item: selected })}
                 onDelete={() => {
@@ -278,6 +377,19 @@ export function VaultPage({
               </div>
             )}
           </>
+        ) : null}
+
+        {vault.screen === "passkeys" ? (
+          <PasskeysPage
+            api={api}
+            items={vault.items}
+            notices={notices}
+            onOpenItem={(itemId) => {
+              vault.setActiveFolderId(null);
+              vault.setSelectedId(itemId);
+              vault.setScreen("vault");
+            }}
+          />
         ) : null}
 
         {vault.screen === "import" ? (

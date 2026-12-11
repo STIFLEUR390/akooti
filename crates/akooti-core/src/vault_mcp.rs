@@ -291,8 +291,9 @@ impl Vault {
         };
         let totp = if item.has_totp {
             let timestamp = u64::try_from(unix_seconds(SystemTime::now())?).unwrap_or(0);
-            self.generate_totp(item_id, crate::TotpAlgorithm::Sha1, timestamp)
+            self.generate_item_totp(item_id, timestamp)
                 .ok()
+                .map(|(code, _)| code)
         } else {
             None
         };
@@ -324,8 +325,29 @@ impl Vault {
         origin: &str,
         scope: McpScope,
     ) -> Result<ExtensionFill, VaultError> {
+        self.mcp_extension_fill_with_mode(principal, item_id, origin, scope, false)
+    }
+
+    /// Reads username, password and TOTP for a paired browser extension,
+    /// optionally allowing registrable-domain matching in addition to exact host matching.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Forbidden`] if `origin` does not match the item or
+    /// the token lacks `scope`/folder access.
+    pub fn mcp_extension_fill_with_mode(
+        &self,
+        principal: &McpPrincipal,
+        item_id: &str,
+        origin: &str,
+        scope: McpScope,
+        allow_domain_match: bool,
+    ) -> Result<ExtensionFill, VaultError> {
         let item = self.mcp_authorize(principal, item_id, scope)?;
-        if !origin_matches(origin, item.primary_url.as_deref(), &item.uris) {
+        let exact = origin_matches(origin, item.primary_url.as_deref(), &item.uris);
+        let domain = allow_domain_match
+            && domain_origin_matches(origin, item.primary_url.as_deref(), &item.uris);
+        if !exact && !domain {
             return Err(VaultError::Forbidden);
         }
         let username = item.username.clone().map(SecretString::new);
@@ -338,8 +360,9 @@ impl Vault {
         };
         let totp = if item.has_totp {
             let timestamp = u64::try_from(unix_seconds(SystemTime::now())?).unwrap_or(0);
-            self.generate_totp(item_id, crate::TotpAlgorithm::Sha1, timestamp)
+            self.generate_item_totp(item_id, timestamp)
                 .ok()
+                .map(|(code, _)| code)
         } else {
             None
         };
@@ -349,6 +372,87 @@ impl Vault {
             username,
             password,
             totp,
+        })
+    }
+
+    /// Attaches a scanned or entered TOTP secret/URI to an existing item or a new login item
+    /// on behalf of a paired browser extension.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::InvalidInput`] for an invalid origin or TOTP secret, or
+    /// [`VaultError::Forbidden`] if the origin/item/scope is not allowed.
+    pub fn mcp_save_totp(
+        &mut self,
+        principal: &McpPrincipal,
+        item_id: Option<&str>,
+        origin: &str,
+        title: Option<&str>,
+        username: Option<&str>,
+        totp_input: &str,
+    ) -> Result<VaultItem, VaultError> {
+        let parsed_origin =
+            Url::parse(origin).map_err(|_| VaultError::InvalidInput("invalid web origin"))?;
+        if !matches!(parsed_origin.scheme(), "http" | "https") {
+            return Err(VaultError::InvalidInput(
+                "origin must use http:// or https://",
+            ));
+        }
+        let host = parsed_origin
+            .host_str()
+            .filter(|h| !h.is_empty())
+            .ok_or(VaultError::InvalidInput("origin missing hostname"))?;
+
+        // Validate the secret/URI syntax before touching the database.
+        let _ = crate::totp::parse_totp_input(totp_input)?;
+        let normalized_secret = SecretString::new(totp_input.trim().to_owned());
+
+        if let Some(target_id) = item_id {
+            let item = self.mcp_authorize(principal, target_id, McpScope::BlindFill)?;
+            let matches_origin = origin_matches(origin, item.primary_url.as_deref(), &item.uris)
+                || domain_origin_matches(origin, item.primary_url.as_deref(), &item.uris);
+            if !matches_origin {
+                return Err(VaultError::Forbidden);
+            }
+            self.set_item_secret(target_id, SecretField::Totp, Some(normalized_secret))?;
+            return self.get_item(target_id);
+        }
+
+        if !principal.has_scope(McpScope::CreateAndFill) {
+            return Err(VaultError::Forbidden);
+        }
+        let folder_id = principal
+            .create_folder()
+            .ok()
+            .map(str::to_owned)
+            .or_else(|| principal.folder_ids.first().cloned())
+            .ok_or(VaultError::Forbidden)?;
+
+        let clean_title = title
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(host)
+            .to_owned();
+        let clean_username = username
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+
+        self.create_item(VaultItemDraft {
+            item_type: ItemType::Login,
+            title: clean_title,
+            primary_url: Some(origin.to_owned()),
+            username: clean_username,
+            password: None,
+            totp_secret: Some(normalized_secret),
+            notes: None,
+            selectors: Selectors::default(),
+            created_by_agent: Some(principal.name.clone()),
+            expires_at: None,
+            favorite: false,
+            folder_ids: vec![folder_id],
+            uris: Vec::new(),
+            custom_fields: Vec::new(),
         })
     }
 
@@ -364,6 +468,17 @@ impl Vault {
     ) -> Result<EphemeralAccount, VaultError> {
         if !principal.has_scope(McpScope::CreateAndFill) {
             return Err(VaultError::Forbidden);
+        }
+        if let Some(raw_url) = draft.primary_url.as_deref() {
+            let parsed = Url::parse(raw_url)
+                .map_err(|_| VaultError::InvalidInput("invalid ephemeral primary URL"))?;
+            if !matches!(parsed.scheme(), "http" | "https")
+                || parsed.host_str().is_none_or(str::is_empty)
+            {
+                return Err(VaultError::InvalidInput(
+                    "ephemeral primary URL must use http:// or https://",
+                ));
+            }
         }
         let folder_id = match draft.folder_id.as_deref() {
             Some(requested) => {
@@ -543,12 +658,85 @@ fn origin_matches(origin: &str, primary_url: Option<&str>, uris: &[ItemUri]) -> 
             .ok()
             .and_then(|parsed| parsed.host_str().map(str::to_owned))
             .is_some_and(|host| host.eq_ignore_ascii_case(&requested_host)),
-        UriMatchType::StartsWith => origin.starts_with(entry.uri.trim_end_matches('/')),
+        UriMatchType::StartsWith => {
+            let prefix = entry.uri.trim_end_matches('/');
+            origin.starts_with(prefix)
+                && matches!(
+                    origin.as_bytes().get(prefix.len()),
+                    None | Some(b'/' | b'?' | b'#' | b':')
+                )
+        }
         UriMatchType::Exact => Url::parse(&entry.uri).is_ok_and(|exact| {
             exact.origin() == requested_origin && exact.path() == requested.path()
         }),
         UriMatchType::Regex => Regex::new(&entry.uri).is_ok_and(|pattern| pattern.is_match(origin)),
     })
+}
+
+/// Checks whether `origin` shares the same registrable domain as the item's
+/// `primary_url` or one of its `uris`.
+fn domain_origin_matches(origin: &str, primary_url: Option<&str>, uris: &[ItemUri]) -> bool {
+    let Ok(requested) = Url::parse(origin) else {
+        return false;
+    };
+    if !matches!(requested.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(req_host) = requested.host_str().map(str::to_ascii_lowercase) else {
+        return false;
+    };
+    let req_domain = registrable_domain(&req_host);
+    if req_domain.is_empty() {
+        return false;
+    }
+    let check_candidate = |raw: &str| -> bool {
+        let Ok(candidate) = Url::parse(raw) else {
+            return false;
+        };
+        if candidate.scheme() != requested.scheme() {
+            return false;
+        }
+        let Some(cand_host) = candidate.host_str().map(str::to_ascii_lowercase) else {
+            return false;
+        };
+        registrable_domain(&cand_host) == req_domain
+    };
+
+    if primary_url.is_some_and(check_candidate) {
+        return true;
+    }
+    uris.iter().any(|entry| {
+        matches!(entry.match_type, UriMatchType::Domain | UriMatchType::Host)
+            && check_candidate(&entry.uri)
+    })
+}
+
+/// Extracts the registrable domain (eTLD+1) of a lowercased host.
+///
+/// Handles IPv4/IPv6, single-label local hosts (`localhost`), `.local`/`.test`,
+/// and common multi-label public suffixes (`.co.uk`, `.com.fr`, `.com.au`, etc.).
+#[must_use]
+pub fn registrable_domain(host: &str) -> String {
+    let clean = host.trim().trim_end_matches('.').to_ascii_lowercase();
+    if clean.is_empty() {
+        return String::new();
+    }
+    if clean.parse::<std::net::IpAddr>().is_ok() || !clean.contains('.') {
+        return clean;
+    }
+    let labels: Vec<&str> = clean.split('.').collect();
+    if labels.len() <= 2 {
+        return clean;
+    }
+    let last_two = format!("{}.{}", labels[labels.len() - 2], labels[labels.len() - 1]);
+    const MULTI_LABEL_TLDS: &[&str] = &[
+        "co.uk", "org.uk", "ac.uk", "gov.uk", "com.au", "net.au", "org.au", "com.br", "com.fr",
+        "asso.fr", "co.jp", "ne.jp", "or.jp", "co.nz", "com.mx", "com.es", "com.pl", "com.tr",
+    ];
+    if MULTI_LABEL_TLDS.contains(&last_two.as_str()) && labels.len() >= 3 {
+        return labels[labels.len() - 3..].join(".");
+    }
+    labels[labels.len() - 2..].join(".")
 }
 
 #[cfg(test)]
@@ -630,5 +818,115 @@ mod tests {
         let uris = [uri("https://app.example.test", UriMatchType::Domain)];
         assert!(origin_matches("https://app.example.test", None, &uris));
         assert!(!origin_matches("https://example.test", None, &uris));
+    }
+
+    #[test]
+    fn starts_with_rejects_lookalike_domains_and_prefix_collisions() {
+        let root = [uri("https://example.test", UriMatchType::StartsWith)];
+        assert!(origin_matches("https://example.test", None, &root));
+        assert!(origin_matches("https://example.test/login", None, &root));
+        assert!(!origin_matches(
+            "https://example.test.evil.com",
+            None,
+            &root
+        ));
+    }
+
+    #[test]
+    fn domain_mode_matches_registrable_domain_and_mcp_save_totp_works() {
+        use super::{domain_origin_matches, registrable_domain};
+        use crate::{
+            ItemType, McpScope, NewMcpToken, PERSONAL_FOLDER_ID, Selectors, Vault, VaultItemDraft,
+        };
+        assert_eq!(
+            registrable_domain("login.app.example.co.uk"),
+            "example.co.uk"
+        );
+        assert_eq!(registrable_domain("sub.example.com"), "example.com");
+        assert!(domain_origin_matches(
+            "https://login.example.com",
+            Some("https://app.example.com"),
+            &[]
+        ));
+        assert!(!domain_origin_matches(
+            "https://evil-example.com",
+            Some("https://app.example.com"),
+            &[]
+        ));
+
+        let temp = tempfile::tempdir().expect("tempdir");
+        let paths = crate::VaultPaths::under_app_data(temp.path());
+        let mut vault = Vault::create(&paths, "master-pw").expect("create");
+        let issued = vault
+            .create_mcp_token(NewMcpToken {
+                name: "ext".to_owned(),
+                scopes: vec![
+                    McpScope::ReadMetadata,
+                    McpScope::BlindFill,
+                    McpScope::CreateAndFill,
+                ],
+                folder_ids: vec![PERSONAL_FOLDER_ID.to_owned()],
+                default_create_folder_id: Some(PERSONAL_FOLDER_ID.to_owned()),
+                expires_at: None,
+            })
+            .expect("issue");
+        let principal = vault
+            .authenticate_mcp_token(&issued.secret)
+            .expect("principal");
+
+        let item = vault
+            .create_item(VaultItemDraft {
+                item_type: ItemType::Login,
+                title: "Portal".to_owned(),
+                primary_url: Some("https://portal.example.com".to_owned()),
+                username: Some("alice".to_owned()),
+                password: Some(crate::SecretString::new("s3cr3t".to_owned())),
+                totp_secret: None,
+                notes: None,
+                selectors: Selectors::default(),
+                created_by_agent: None,
+                expires_at: None,
+                favorite: false,
+                folder_ids: vec![PERSONAL_FOLDER_ID.to_owned()],
+                uris: Vec::new(),
+                custom_fields: Vec::new(),
+            })
+            .expect("item");
+
+        assert!(
+            vault
+                .mcp_extension_fill(
+                    &principal,
+                    &item.id,
+                    "https://auth.example.com",
+                    McpScope::BlindFill
+                )
+                .is_err()
+        );
+        let fill = vault
+            .mcp_extension_fill_with_mode(
+                &principal,
+                &item.id,
+                "https://auth.example.com",
+                McpScope::BlindFill,
+                true,
+            )
+            .expect("domain fill");
+        assert_eq!(fill.password.as_ref().map(|s| s.expose()), Some("s3cr3t"));
+
+        let updated = vault
+            .mcp_save_totp(
+                &principal,
+                Some(&item.id),
+                "https://auth.example.com",
+                None,
+                None,
+                "otpauth://totp/Example:alice?secret=JBSWY3DPEHPK3PXP&algorithm=SHA256&digits=8&period=30",
+            )
+            .expect("save totp");
+        assert!(updated.has_totp);
+        let (code, params) = vault.generate_item_totp(&item.id, 59).expect("gen totp");
+        assert_eq!(code.expose().len(), 8);
+        assert_eq!(params.digits, 8);
     }
 }

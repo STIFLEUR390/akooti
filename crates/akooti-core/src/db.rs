@@ -8,7 +8,8 @@ use crate::error::VaultError;
 
 const MIGRATION_V1: &str = include_str!("../migrations/001_init.sql");
 const MIGRATION_V2: &str = include_str!("../migrations/002_sync_backup.sql");
-const CURRENT_SCHEMA_VERSION: i64 = 2;
+const MIGRATION_V3: &str = include_str!("../migrations/003_totp_passkeys.sql");
+const CURRENT_SCHEMA_VERSION: i64 = 3;
 
 pub(crate) struct VaultMeta {
     pub(crate) vault_id: String,
@@ -47,6 +48,9 @@ pub(crate) fn migrate(connection: &mut Connection) -> Result<(), VaultError> {
     }
     if version < 2 {
         apply(connection, MIGRATION_V2, 2)?;
+    }
+    if version < 3 {
+        apply(connection, MIGRATION_V3, 3)?;
     }
     ensure_system_folders(connection)?;
     Ok(())

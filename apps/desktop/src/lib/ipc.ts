@@ -16,11 +16,15 @@
 import type {
   CustomField,
   Folder,
+  PasskeyInfo,
+  PasswordHistoryEntry,
   RevealedSecret,
   RoutingPatternType,
   RoutingRule,
   SecretField,
   SelectorSet,
+  SyncRestoreInput,
+  TotpDetails,
   UriMatchType,
   VaultItem,
   VaultItemType,
@@ -417,8 +421,15 @@ export interface AkootiApi {
   setItemSecret(id: string, field: SecretField, value: string | null): Promise<void>;
   revealSecret(id: string, field: SecretField, customFieldId?: string): Promise<RevealedSecret>;
   totpCode(id: string): Promise<RevealedSecret>;
+  totpDetails(id: string): Promise<TotpDetails>;
+  listPasswordHistory(itemId: string): Promise<PasswordHistoryEntry[]>;
+  revealPasswordHistory(itemId: string, historyId: string): Promise<RevealedSecret>;
   addItemCustomField(itemId: string, field: CustomFieldInput): Promise<VaultItem>;
   removeItemCustomField(itemId: string, fieldId: string): Promise<void>;
+
+  listPasskeys(itemId?: string): Promise<PasskeyInfo[]>;
+  linkPasskeyToItem(passkeyId: string, itemId: string | null): Promise<PasskeyInfo>;
+  deletePasskey(passkeyId: string): Promise<void>;
 
   generatePassword(options: PasswordOptions): Promise<GeneratedSecret>;
   generatePassphrase(options: PassphraseOptions): Promise<GeneratedSecret>;
@@ -440,6 +451,7 @@ export interface AkootiApi {
   syncDisconnect(): Promise<SyncStatus>;
   syncNow(): Promise<SyncRun>;
   syncResync(): Promise<SyncRun>;
+  syncRestoreVault(input: SyncRestoreInput): Promise<Folder[]>;
   /** SQL setup script embedded in the build; safe to copy or save. */
   supabaseSetupSql(): Promise<string>;
   /** Saves the setup script through the native dialog. */
@@ -630,8 +642,16 @@ export const tauriApi: AkootiApi = {
   revealSecret: (id, field, customFieldId) =>
     call("reveal_secret", { id, field, customFieldId: customFieldId ?? null }),
   totpCode: (id) => call("totp_code", { id }),
+  totpDetails: (id) => call("totp_details", { id }),
+  listPasswordHistory: (itemId) => call("list_password_history", { itemId }),
+  revealPasswordHistory: (itemId, historyId) =>
+    call("reveal_password_history", { itemId, historyId }),
   addItemCustomField: (itemId, field) => call("add_item_custom_field", { itemId, field }),
   removeItemCustomField: (itemId, fieldId) => call("remove_item_custom_field", { itemId, fieldId }),
+
+  listPasskeys: (itemId) => call("list_passkeys", { itemId: itemId ?? null }),
+  linkPasskeyToItem: (passkeyId, itemId) => call("link_passkey_to_item", { passkeyId, itemId }),
+  deletePasskey: (passkeyId) => call("delete_passkey", { passkeyId }),
 
   generatePassword: (options) => call("generate_password", { options }),
   generatePassphrase: (options) => call("generate_passphrase", { options }),
@@ -647,6 +667,7 @@ export const tauriApi: AkootiApi = {
   syncDisconnect: () => call("sync_disconnect"),
   syncNow: () => call("sync_now"),
   syncResync: () => call("sync_resync"),
+  syncRestoreVault: (input) => call("sync_restore_vault", { input }),
   supabaseSetupSql: () => call("supabase_setup_sql"),
   saveSupabaseSetup: () => call("save_supabase_setup"),
   copyText: (value) => call("copy_text", { value }),
@@ -707,4 +728,14 @@ export function resolveApi(): AkootiApi {
 export const api: AkootiApi = resolveApi();
 
 /** Re-exported so components do not import from `@akooti/shared` directly. */
-export type { CustomField, Folder, RevealedSecret, RoutingRule, VaultItem };
+export type {
+  CustomField,
+  Folder,
+  PasskeyInfo,
+  PasswordHistoryEntry,
+  RevealedSecret,
+  RoutingRule,
+  SyncRestoreInput,
+  TotpDetails,
+  VaultItem,
+};

@@ -18,15 +18,12 @@ export function passkeyRequest(token: string, request: PasskeyRequest): DaemonRe
       token,
       origin: request.origin,
       rpId: request.rpId,
-      // `rp.name` is mandatory for the browser; falling back to the id keeps a
-      // page that omits it working instead of failing deep in the vault.
       rpName: request.rpName ?? request.rpId,
-      // Also mandatory upstream. An empty handle is refused by the vault rather
-      // than invented here: a credential with a fabricated user is worse than a
-      // fallback to the browser.
       userHandle: request.userHandle ?? "",
       userName: request.userName ?? "",
       challenge: request.challenge,
+      excludeCredentials: request.excludeCredentials ?? [],
+      discoverable: request.residentKey,
     };
   }
   return {
@@ -36,6 +33,7 @@ export function passkeyRequest(token: string, request: PasskeyRequest): DaemonRe
     rpId: request.rpId,
     challenge: request.challenge,
     allowCredentials: request.allowCredentials,
+    selectedCredentialId: request.selectedCredentialId ?? null,
   };
 }
 

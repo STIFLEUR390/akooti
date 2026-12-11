@@ -40,6 +40,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
 ureq = "3"
+url = "2"
 zeroize = "1"
 
 [dev-dependencies]

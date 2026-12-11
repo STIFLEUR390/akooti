@@ -21,6 +21,9 @@
     "wxt": "^0.21.5"
   },
   "dependencies": {
+    "@noble/ciphers": "^2.4.0",
+    "hash-wasm": "^4.13.0",
+    "jsqr": "^1.4.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1"
   }

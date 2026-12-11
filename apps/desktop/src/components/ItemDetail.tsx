@@ -1,10 +1,17 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
-import type { Folder, SecretField, VaultItem } from "@akooti/shared";
+import type {
+  Folder,
+  PasskeyInfo,
+  PasswordHistoryEntry,
+  SecretField,
+  VaultItem,
+} from "@akooti/shared";
 
 import { absoluteDate, hostOf, itemTypeLabel, relativeTime } from "../lib/format";
 import type { CustomFieldInput } from "../lib/ipc";
 import { Icon } from "./Icons";
+import { QrCodeSvg } from "./QrCodeSvg";
 
 interface ItemDetailProps {
   item: VaultItem;
@@ -19,6 +26,18 @@ interface ItemDetailProps {
   onCopy: (value: string, label: string) => void;
   totpCode: string | null;
   totpSeconds: number;
+  totpPeriod: number;
+  totpDigits: number;
+  totpAlgorithm: "SHA1" | "SHA256" | "SHA512";
+  passkeys: PasskeyInfo[];
+  onUnlinkPasskey: (passkeyId: string) => void;
+  onOpenPasskeys: () => void;
+  passwordHistory: PasswordHistoryEntry[];
+  revealedHistoryId: string | null;
+  revealedHistoryValue: string | null;
+  onLoadHistory: () => void;
+  onRevealHistory: (historyId: string) => void;
+  onHideHistory: () => void;
   onEdit: () => void;
   onEditSecrets: () => void;
   onDelete: () => void;
@@ -52,6 +71,18 @@ export function ItemDetail({
   onCopy,
   totpCode,
   totpSeconds,
+  totpPeriod,
+  totpDigits,
+  totpAlgorithm,
+  passkeys,
+  onUnlinkPasskey,
+  onOpenPasskeys,
+  passwordHistory,
+  revealedHistoryId,
+  revealedHistoryValue,
+  onLoadHistory,
+  onRevealHistory,
+  onHideHistory,
   onEdit,
   onEditSecrets,
   onDelete,
@@ -71,9 +102,29 @@ export function ItemDetail({
   });
   const [showFieldForm, setShowFieldForm] = useState(false);
   const [confirmDelete, setConfirmDelete] = useState(false);
+  const [historyOpen, setHistoryOpen] = useState(false);
+
+  useEffect(() => {
+    setHistoryOpen(false);
+  }, [item.id]);
 
   const passwordShown = revealedField === "password";
   const notesShown = revealedField === "notes";
+  const totpQrShown = revealedField === "totp" && revealedValue !== null;
+  const totpQrUri = totpQrShown
+    ? revealedValue.startsWith("otpauth://")
+      ? revealedValue
+      : `otpauth://totp/${encodeURIComponent(
+          item.username ? `${item.title}:${item.username}` : item.title,
+        )}?secret=${encodeURIComponent(revealedValue)}&issuer=${encodeURIComponent(
+          item.title,
+        )}&algorithm=${totpAlgorithm}&digits=${totpDigits}&period=${totpPeriod}`
+    : null;
+  const formattedTotp = totpCode
+    ? totpCode.length === 8
+      ? `${totpCode.slice(0, 4)} ${totpCode.slice(4)}`
+      : `${totpCode.slice(0, 3)} ${totpCode.slice(3)}`
+    : "— — —";
   const missingFolders = folders.filter((folder) => !item.folderIds.includes(folder.id));
 
   return (
@@ -219,7 +270,7 @@ export function ItemDetail({
             <>
               <div className="detail__value">
                 <code className="totp" aria-live="polite">
-                  {totpCode ? `${totpCode.slice(0, 3)} ${totpCode.slice(3)}` : "— — —"}
+                  {formattedTotp}
                 </code>
                 <button
                   type="button"
@@ -231,18 +282,37 @@ export function ItemDetail({
                 >
                   <Icon name="copy" size={14} />
                 </button>
+                <button
+                  type="button"
+                  className="icon-button"
+                  onClick={() => (totpQrShown ? onHideReveal() : onReveal("totp"))}
+                  aria-label={totpQrShown ? "Masquer le QR 2FA" : "Afficher le QR 2FA 30 s"}
+                  title={totpQrShown ? "Masquer QR" : "Code QR 2FA (30 s)"}
+                >
+                  <Icon name="qr" size={14} />
+                </button>
               </div>
               <div
                 className="totp-bar"
                 role="progressbar"
                 aria-valuemin={0}
-                aria-valuemax={30}
+                aria-valuemax={totpPeriod}
                 aria-valuenow={totpSeconds}
                 aria-label="Validité du code"
               >
-                <span style={{ width: `${(totpSeconds / 30) * 100}%` }} />
+                <span style={{ width: `${(totpSeconds / Math.max(1, totpPeriod)) * 100}%` }} />
               </div>
-              <p className="field__hint">Renouvelé dans {totpSeconds} s</p>
+              <p className="field__hint">
+                Renouvelé dans {totpSeconds} s · {totpAlgorithm} · {totpDigits} ch. · {totpPeriod} s
+              </p>
+              {totpQrShown && totpQrUri ? (
+                <div className="qr-box">
+                  <QrCodeSvg value={totpQrUri} size={148} />
+                  <p className="detail__countdown" role="timer" aria-live="off">
+                    <Icon name="clock" size={12} /> Masqué dans {revealRemaining} s
+                  </p>
+                </div>
+              ) : null}
             </>
           ) : (
             <p className="field__hint">Aucune graine TOTP enregistrée.</p>
@@ -462,6 +532,99 @@ export function ItemDetail({
             })}
           </ul>
         )}
+      </section>
+
+      <section className="detail__section">
+        <h3>
+          Passkeys associées
+          <button type="button" className="text-button" onClick={onOpenPasskeys}>
+            Gérer
+          </button>
+        </h3>
+        {passkeys.length === 0 ? (
+          <p className="field__hint">Aucune passkey associée à cette entrée.</p>
+        ) : (
+          <ul className="plain-list">
+            {passkeys.map((pk) => (
+              <li key={pk.id}>
+                <Icon name="passkey" size={13} />
+                <strong>{pk.rpId}</strong>
+                <span>{pk.userName}</span>
+                {pk.discoverable ? <span className="chip chip--action">Découvrable</span> : null}
+                <button
+                  type="button"
+                  className="text-button"
+                  onClick={() => onUnlinkPasskey(pk.id)}
+                >
+                  Délier
+                </button>
+              </li>
+            ))}
+          </ul>
+        )}
+      </section>
+
+      <section className="detail__section">
+        <h3>
+          Historique des mots de passe
+          <button
+            type="button"
+            className="text-button"
+            onClick={() => {
+              const next = !historyOpen;
+              setHistoryOpen(next);
+              if (next) {
+                onLoadHistory();
+              } else {
+                onHideHistory();
+              }
+            }}
+            aria-expanded={historyOpen}
+          >
+            <Icon name="history" size={12} /> {historyOpen ? "Masquer" : "Afficher"}
+          </button>
+        </h3>
+        {historyOpen ? (
+          passwordHistory.length === 0 ? (
+            <p className="field__hint">Aucun ancien mot de passe archivé pour cette entrée.</p>
+          ) : (
+            <ul className="plain-list history-list">
+              {passwordHistory.map((entry) => {
+                const shown = revealedHistoryId === entry.id && revealedHistoryValue !== null;
+                return (
+                  <li key={entry.id}>
+                    <span>{absoluteDate(entry.changedAt)}</span>
+                    <code className={shown ? "secret secret--visible" : "secret"}>
+                      {shown ? revealedHistoryValue : MASK}
+                    </code>
+                    {shown ? (
+                      <>
+                        <button
+                          type="button"
+                          className="text-button"
+                          onClick={() => onCopy(revealedHistoryValue, "Ancien mot de passe")}
+                        >
+                          <Icon name="copy" size={12} /> Copier
+                        </button>
+                        <button type="button" className="text-button" onClick={onHideHistory}>
+                          Masquer
+                        </button>
+                      </>
+                    ) : (
+                      <button
+                        type="button"
+                        className="text-button"
+                        onClick={() => onRevealHistory(entry.id)}
+                      >
+                        <Icon name="eye" size={12} /> Révéler 30 s
+                      </button>
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          )
+        ) : null}
       </section>
 
       <footer className="detail__footer">

@@ -69,14 +69,15 @@ pub fn copy_secret(
     guard: State<'_, ClipboardGuard>,
     value: String,
 ) -> Result<ClipboardReceiptDto, CommandError> {
-    if value.is_empty() {
+    let secret = zeroize::Zeroizing::new(value);
+    if secret.is_empty() {
         return Err(CommandError::new(
             "invalid_input",
             "Il n'y a rien à copier.",
         ));
     }
     app.clipboard()
-        .write_text(value.clone())
+        .write_text(secret.as_str())
         .map_err(|_| CommandError::new("clipboard", "Le presse-papiers est indisponible."))?;
 
     let generation = guard.next_generation();
@@ -93,7 +94,7 @@ pub fn copy_secret(
         if handle
             .clipboard()
             .read_text()
-            .is_ok_and(|text| text == value)
+            .is_ok_and(|text| text == secret.as_str())
         {
             let _ = handle.clipboard().clear();
         }

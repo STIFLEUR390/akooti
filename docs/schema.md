@@ -5,12 +5,14 @@ Akooti manipule deux schémas :
 1. **Local (SQLCipher)** — ✅ implémenté. C'est la source de vérité du produit :
    une base chiffrée au niveau fichier (AES-256 via SQLCipher) **et** un
    chiffrement applicatif XChaCha20-Poly1305 sur chaque champ sensible, en RAM.
-2. **Supabase (E2EE)** — 🧭 conception cible, non implémentée. Le serveur ne voit
+2. **Supabase (E2EE)** — ✅ implémenté (`supabase/setup.sql`). Le serveur ne voit
    que des blobs chiffrés côté client, plus les métadonnées techniques
    nécessaires à la synchronisation temps réel.
 
 > **Source de vérité du schéma local :**
-> [`crates/akooti-core/migrations/001_init.sql`](../crates/akooti-core/migrations/001_init.sql).
+> [`crates/akooti-core/migrations/001_init.sql`](../crates/akooti-core/migrations/001_init.sql),
+> [`002_sync_backup.sql`](../crates/akooti-core/migrations/002_sync_backup.sql) et
+> [`003_totp_passkeys.sql`](../crates/akooti-core/migrations/003_totp_passkeys.sql) (`CURRENT_SCHEMA_VERSION = 3`).
 > Ce document explique les choix, l'ordre des colonnes et les invariants ; en cas
 > de divergence, la migration gagne.
 
@@ -106,6 +108,7 @@ jetons MCP, les règles de routage et les tests s'y réfèrent.
   `is_compromised`, `password_updated_at`. Remplies par l'audit de santé
   (`crates/akooti-core/src/health.rs`) ; le suffixe SHA-1 n'est jamais stocké,
   la comparaison avec une réponse HIBP se fait à la volée.
+- Paramètres TOTP (`003_totp_passkeys.sql`) : `totp_algorithm` (`SHA1`, `SHA256`, `SHA512`), `totp_digits` (`6` ou `8`), `totp_period` (défaut `30`).
 - Traçabilité IA : `created_by_agent`, `expires_at` (TTL des comptes de test).
 - Divers : `favorite`, `created_at`, `updated_at`, `deleted_at`.
 - Index : `idx_items_primary_url` (filtré sur `deleted_at IS NULL`) et
@@ -133,10 +136,7 @@ demandé aucun changement de schéma.
   recopiée sur un autre credential cesse de s'authentifier.
 - La clé publique n'est **pas** stockée : elle se redérive du scalaire. Un seul
   secret à protéger, au lieu de deux qui pourraient diverger.
-- `item_id` reste `NULL` : un passkey appartient à une relying party, pas à une
-  entrée, et il n'a donc pas de dossier — le cloisonnement par dossier des
-  jetons MCP ne s'y applique pas (voir [architecture.md](./architecture.md)
-  §4.6).
+- `item_id` (optionnel) peut rattacher la passkey à une entrée `login` existante depuis la page **Passkeys** ; `discoverable` et `updated_at` (`003_totp_passkeys.sql`) gèrent les clés découvrables et la résolution de conflit LWW lors de la synchronisation.
 - `sign_count` avance à chaque assertion, pour qu'une relying party puisse
   repérer un clone ; `last_used_at` date la dernière cérémonie.
 

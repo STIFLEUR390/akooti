@@ -85,6 +85,12 @@ pub struct PasskeyRegistration {
     pub user_name: String,
     /// Challenge to echo in `clientDataJSON`.
     pub challenge: Vec<u8>,
+    /// Credential ids the relying party excludes from new registration.
+    pub exclude_credentials: Vec<Vec<u8>>,
+    /// Whether the credential is discoverable (resident key).
+    pub discoverable: bool,
+    /// Optional vault item to associate with this passkey.
+    pub item_id: Option<String>,
 }
 
 /// Everything a relying party needs back from a registration: no secret.
@@ -111,8 +117,39 @@ pub struct PasskeyAssertion {
     pub rp_id: String,
     /// Challenge to echo in `clientDataJSON`.
     pub challenge: Vec<u8>,
-    /// Credential ids the relying party accepts; an empty list is refused.
+    /// Credential ids the relying party accepts; empty requires an explicit selection.
     pub allow_credentials: Vec<Vec<u8>>,
+    /// Explicitly chosen credential id from the extension account chooser.
+    pub selected_credential_id: Option<Vec<u8>>,
+}
+
+/// Public metadata of a stored passkey (never carries the private key).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PasskeyInfo {
+    /// Row identifier.
+    pub id: String,
+    /// Associated vault item, if linked.
+    pub item_id: Option<String>,
+    /// Credential id presented to relying parties.
+    pub credential_id: Vec<u8>,
+    /// Relying party domain.
+    pub rp_id: String,
+    /// Human-readable relying party name.
+    pub rp_name: String,
+    /// Opaque user handle.
+    pub user_handle: Vec<u8>,
+    /// Account name shown to the user.
+    pub user_name: String,
+    /// Signature counter.
+    pub sign_count: u32,
+    /// Whether this credential can be discovered without `allowCredentials`.
+    pub discoverable: bool,
+    /// Creation timestamp (Unix seconds).
+    pub created_at: i64,
+    /// Last assertion timestamp (Unix seconds).
+    pub last_used_at: Option<i64>,
+    /// Last metadata/counter update timestamp (Unix seconds).
+    pub updated_at: i64,
 }
 
 /// Signature produced for one assertion: no secret either.
@@ -155,6 +192,18 @@ impl Vault {
         let rp_id = checked_relying_party(&request.origin, &request.rp_id)?;
         check_registration(request)?;
 
+        if !request.exclude_credentials.is_empty()
+            && find_passkey(self.connection(), &rp_id, &request.exclude_credentials)?.is_some()
+        {
+            return Err(VaultError::InvalidInput(
+                "a credential for this relying party is already registered",
+            ));
+        }
+
+        if let Some(item_id) = request.item_id.as_deref() {
+            crate::items::get(self.connection(), item_id, false)?;
+        }
+
         let mut credential_id = vec![0_u8; CREDENTIAL_ID_LEN];
         OsRng.fill_bytes(&mut credential_id);
         let key = SigningKey::random(&mut OsRng);
@@ -188,11 +237,12 @@ impl Vault {
         self.connection().execute(
             "INSERT INTO passkeys (
                  id, item_id, credential_id, rp_id, rp_name, user_handle, user_name,
-                 encrypted_private_key, private_key_nonce, sign_count, created_at,
-                 last_used_at, deleted_at
-             ) VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, NULL, NULL)",
+                 encrypted_private_key, private_key_nonce, sign_count, discoverable,
+                 created_at, last_used_at, updated_at, deleted_at
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 0, ?10, ?11, NULL, ?11, NULL)",
             params![
                 uuid::Uuid::new_v4().to_string(),
+                request.item_id,
                 credential_id,
                 rp_id,
                 request.rp_name,
@@ -200,6 +250,7 @@ impl Vault {
                 request.user_name,
                 encrypted.ciphertext,
                 encrypted.nonce.as_slice(),
+                request.discoverable,
                 now,
             ],
         )?;
@@ -231,16 +282,31 @@ impl Vault {
         }
         let rp_id = checked_relying_party(&request.origin, &request.rp_id)?;
         check_challenge(&request.challenge)?;
-        if request.allow_credentials.is_empty() {
-            // Without a listed credential there is nothing to select: this
-            // authenticator is not discoverable and has no account chooser.
-            return Err(VaultError::InvalidInput(
-                "the ceremony lists no credential to assert with",
-            ));
-        }
+        let candidates: Vec<Vec<u8>> = match &request.selected_credential_id {
+            Some(selected) => {
+                if !request.allow_credentials.is_empty()
+                    && !request
+                        .allow_credentials
+                        .iter()
+                        .any(|allowed| allowed == selected)
+                {
+                    return Err(VaultError::Forbidden);
+                }
+                vec![selected.clone()]
+            }
+            None => {
+                if request.allow_credentials.is_empty() {
+                    // Without a listed or explicitly chosen credential, refuse to guess.
+                    return Err(VaultError::InvalidInput(
+                        "the ceremony lists no credential to assert with",
+                    ));
+                }
+                request.allow_credentials.clone()
+            }
+        };
 
-        let stored = find_passkey(self.connection(), &rp_id, &request.allow_credentials)?
-            .ok_or(VaultError::NotFound)?;
+        let stored =
+            find_passkey(self.connection(), &rp_id, &candidates)?.ok_or(VaultError::NotFound)?;
         let scalar = decrypt_bytes(
             self.master_key(),
             &stored.encrypted,
@@ -260,7 +326,7 @@ impl Vault {
 
         let now = unix_seconds(SystemTime::now())?;
         self.connection().execute(
-            "UPDATE passkeys SET sign_count = ?2, last_used_at = ?3 WHERE id = ?1",
+            "UPDATE passkeys SET sign_count = ?2, last_used_at = ?3, updated_at = ?3 WHERE id = ?1",
             params![stored.row_id, sign_count, now],
         )?;
 
@@ -272,6 +338,122 @@ impl Vault {
             user_handle: Some(stored.user_handle),
         })
     }
+
+    /// Lists stored passkeys (metadata only, never private keys), optionally filtered by item.
+    ///
+    /// # Errors
+    ///
+    /// Returns a database error when passkeys cannot be read.
+    pub fn list_passkeys(&self, item_id: Option<&str>) -> Result<Vec<PasskeyInfo>, VaultError> {
+        let sql = "SELECT id, item_id, credential_id, rp_id, rp_name, user_handle, user_name,
+                          sign_count, discoverable, created_at, last_used_at, updated_at
+                   FROM passkeys
+                   WHERE deleted_at IS NULL AND (?1 IS NULL OR item_id = ?1)
+                   ORDER BY COALESCE(last_used_at, created_at) DESC, id";
+        let mut statement = self.connection().prepare(sql)?;
+        let rows = statement
+            .query_map([item_id], passkey_info_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Lists discoverable passkeys matching a relying party for the extension chooser.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::Forbidden`] without `blind_fill` or [`VaultError::InvalidInput`]
+    /// when `rp_id` does not belong to `origin`.
+    pub fn list_passkeys_for_rp(
+        &self,
+        principal: &McpPrincipal,
+        origin: &str,
+        rp_id: &str,
+    ) -> Result<Vec<PasskeyInfo>, VaultError> {
+        if !principal.has_scope(McpScope::BlindFill) {
+            return Err(VaultError::Forbidden);
+        }
+        let rp_id = checked_relying_party(origin, rp_id)?;
+        let mut statement = self.connection().prepare(
+            "SELECT id, item_id, credential_id, rp_id, rp_name, user_handle, user_name,
+                    sign_count, discoverable, created_at, last_used_at, updated_at
+             FROM passkeys
+             WHERE deleted_at IS NULL AND rp_id = ?1 AND discoverable = 1
+             ORDER BY COALESCE(last_used_at, created_at) DESC, id",
+        )?;
+        let rows = statement
+            .query_map([&rp_id], passkey_info_from_row)?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Links or unlinks a passkey to/from a vault item.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::NotFound`] if the passkey or target item does not exist.
+    pub fn link_passkey(
+        &mut self,
+        passkey_id: &str,
+        item_id: Option<&str>,
+    ) -> Result<PasskeyInfo, VaultError> {
+        if let Some(target_item) = item_id {
+            crate::items::get(self.connection(), target_item, false)?;
+        }
+        let now = unix_seconds(SystemTime::now())?;
+        let changed = self.connection().execute(
+            "UPDATE passkeys SET item_id = ?2, updated_at = ?3
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![passkey_id, item_id, now],
+        )?;
+        if changed == 0 {
+            return Err(VaultError::NotFound);
+        }
+        self.connection()
+            .query_row(
+                "SELECT id, item_id, credential_id, rp_id, rp_name, user_handle, user_name,
+                        sign_count, discoverable, created_at, last_used_at, updated_at
+                 FROM passkeys WHERE id = ?1 AND deleted_at IS NULL",
+                [passkey_id],
+                passkey_info_from_row,
+            )
+            .map_err(VaultError::from)
+    }
+
+    /// Soft-deletes a passkey so the removal propagates across synced devices.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VaultError::NotFound`] if the passkey does not exist.
+    pub fn delete_passkey(&mut self, passkey_id: &str) -> Result<(), VaultError> {
+        let now = unix_seconds(SystemTime::now())?;
+        let changed = self.connection().execute(
+            "UPDATE passkeys SET deleted_at = ?2, updated_at = ?2
+             WHERE id = ?1 AND deleted_at IS NULL",
+            params![passkey_id, now],
+        )?;
+        if changed == 0 {
+            return Err(VaultError::NotFound);
+        }
+        Ok(())
+    }
+}
+
+fn passkey_info_from_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PasskeyInfo> {
+    let sign_count: i64 = row.get(7)?;
+    Ok(PasskeyInfo {
+        id: row.get(0)?,
+        item_id: row.get(1)?,
+        credential_id: row.get(2)?,
+        rp_id: row.get(3)?,
+        rp_name: row.get(4)?,
+        user_handle: row.get(5)?,
+        user_name: row.get(6)?,
+        sign_count: u32::try_from(sign_count).map_err(|_| rusqlite::Error::InvalidQuery)?,
+        discoverable: row.get(8)?,
+        created_at: row.get(9)?,
+        last_used_at: row.get(10)?,
+        updated_at: row.get(11)?,
+    })
 }
 
 /// Row of `passkeys` needed to answer one assertion.

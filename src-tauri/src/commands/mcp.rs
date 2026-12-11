@@ -259,24 +259,27 @@ pub fn list_mcp_audit_log(
         .map(|entries| entries.into_iter().map(McpAuditEntryDto::from).collect())
 }
 
-/// Reports whether the local daemon answers, without needing an unlocked vault.
+/// Reports whether the local daemon answers a live handshake, without needing an unlocked vault.
 #[tauri::command]
 pub fn daemon_status() -> DaemonStatusDto {
     let path = akooti_ipc::socket_path().ok();
-    let running = path.as_deref().is_some_and(|path| path.exists());
+    let handshake = path.as_deref().and_then(|socket| {
+        if !socket.exists() {
+            return None;
+        }
+        let client = akooti_ipc::DaemonClient::new(akooti_ipc::ClientConfig::at(socket));
+        match client.call(&akooti_ipc::Request::Handshake {
+            protocol_version: akooti_ipc::PROTOCOL_VERSION,
+            client: "ui".to_owned(),
+        }) {
+            Ok(akooti_ipc::ResponseBody::Handshake(h)) => Some(h),
+            _ => None,
+        }
+    });
     DaemonStatusDto {
-        running,
+        running: handshake.is_some(),
         socket_path: path.map(|path| path.display().to_string()),
-        capabilities: if running {
-            vec![
-                "vault_search".to_owned(),
-                "cdp_autofill".to_owned(),
-                "create_and_fill".to_owned(),
-                "exec_env".to_owned(),
-            ]
-        } else {
-            Vec::new()
-        },
+        capabilities: handshake.map(|h| h.capabilities).unwrap_or_default(),
     }
 }
 

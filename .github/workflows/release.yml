@@ -10,8 +10,64 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Verify tests, lint, clippy & typecheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            libxdo-dev \
+            libssl-dev \
+            build-essential \
+            curl wget file pkg-config
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "."
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun install
+        uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+
+      - name: Install JS dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Rust checks & tests
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo test --workspace --locked
+
+      - name: JS/TS checks, tests & builds
+        run: |
+          bun run lint
+          bun run format:check
+          bun run typecheck
+          bun test
+          bun run build
+
   bundle:
     name: ${{ matrix.platform }} ${{ matrix.args }}
+    needs: [verify]
     strategy:
       fail-fast: false
       matrix:
@@ -96,6 +152,53 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Akooti ${{ github.ref_name }}"
           releaseBody: "Voir CHANGELOG.md et docs/release.md."
-          releaseDraft: true
+          releaseDraft: ${{ github.event_name != 'push' }}
           prerelease: false
           args: ${{ matrix.args }} ${{ steps.signing.outputs.config }}
+
+  extension-release:
+    name: Build & attach browser extensions
+    runs-on: ubuntu-latest
+    needs: [verify, bundle]
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: latest
+
+      - name: Cache Bun install
+        uses: actions/cache@v5
+        with:
+          path: ~/.bun/install/cache
+          key: ${{ runner.os }}-bun-${{ hashFiles('bun.lock') }}
+          restore-keys: ${{ runner.os }}-bun-
+
+      - name: Install
+        run: bun install --frozen-lockfile
+
+      - name: Build & package browser extensions
+        run: |
+          bun run --filter @akooti/extension zip
+          bun run --filter @akooti/extension zip:firefox
+          cd apps/extension/.output
+          sha256sum *.zip > SHA256SUMS-extensions.txt
+
+      - name: Upload extension artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: akooti-extensions-${{ github.ref_name }}
+          path: |
+            apps/extension/.output/*.zip
+            apps/extension/.output/SHA256SUMS-extensions.txt
+
+      - name: Attach extensions to published GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" \
+            apps/extension/.output/*.zip \
+            apps/extension/.output/SHA256SUMS-extensions.txt \
+            --clobber

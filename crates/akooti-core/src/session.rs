@@ -39,6 +39,20 @@ impl VaultSession {
         Ok(())
     }
 
+    /// Restores a vault from a sync envelope and leaves the session unlocked.
+    pub fn restore_from_envelope(
+        &mut self,
+        password: &str,
+        envelope: &crate::sync::SyncEnvelope,
+    ) -> Result<(), VaultError> {
+        let vault = Vault::restore_from_envelope(&self.paths, password, envelope)?;
+        self.auto_lock_minutes = vault.auto_lock_minutes();
+        self.vault = Some(vault);
+        self.touch();
+        self.last_maintenance = SystemTime::now();
+        Ok(())
+    }
+
     /// Unlocks the existing vault and resets inactivity.
     pub fn unlock(&mut self, password: &str) -> Result<(), VaultError> {
         let now = SystemTime::now();

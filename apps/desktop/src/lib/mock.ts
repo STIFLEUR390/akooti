@@ -13,11 +13,15 @@
 import { AGENTS_MCP_FOLDER_ID, DEV_LOCAL_FOLDER_ID, PERSONAL_FOLDER_ID } from "@akooti/shared";
 import type {
   Folder,
+  PasskeyInfo,
+  PasswordHistoryEntry,
   RevealedSecret,
   RoutingRule,
+  SelectorSet,
+  SyncRestoreInput,
+  TotpDetails,
   VaultItem,
   VaultItemType,
-  SelectorSet,
 } from "@akooti/shared";
 
 import { IpcError } from "./ipc-error";
@@ -60,6 +64,10 @@ const MASTER_PASSWORD = "akooti-demo-2026";
 /** Seconds a revealed secret stays visible, mirroring the Rust default. */
 const SECRET_TTL_SECONDS = 30;
 
+interface MockPasswordHistory extends PasswordHistoryEntry {
+  value: string;
+}
+
 interface MockItem extends VaultItem {
   password: string | null;
   totpSecret: string | null;
@@ -72,6 +80,8 @@ interface MockState {
   unlocked: boolean;
   folders: Folder[];
   items: MockItem[];
+  passwordHistory: MockPasswordHistory[];
+  passkeys: PasskeyInfo[];
   rules: RoutingRule[];
   routingEnabled: boolean;
   tokens: McpToken[];
@@ -256,6 +266,23 @@ export function createMockApi(): AkootiApi {
     unlocked: false,
     folders: baseFolders(),
     items: [],
+    passwordHistory: [],
+    passkeys: [
+      {
+        id: "pk-demo-1",
+        itemId: null,
+        credentialId: "ZGVtb19jcmVkZW50aWFsXzAx",
+        rpId: "github.com",
+        rpName: "GitHub",
+        userHandle: "YWxpY2U",
+        userName: "alice@example.test",
+        signCount: 3,
+        discoverable: true,
+        createdAt: now() - 86_400 * 7,
+        updatedAt: now() - 86_400,
+        lastUsedAt: now() - 86_400,
+      },
+    ],
     rules: [],
     routingEnabled: true,
     tokens: [],
@@ -540,6 +567,17 @@ export function createMockApi(): AkootiApi {
       requireUnlocked();
       const item = findItem(id);
       if (field === "password") {
+        if (item.password && item.password !== value) {
+          state.passwordHistory = [
+            {
+              id: newId(),
+              itemId: item.id,
+              changedAt: now(),
+              value: item.password,
+            },
+            ...state.passwordHistory,
+          ];
+        }
         item.password = value;
         item.passwordUpdatedAt = value ? now() : null;
       } else if (field === "totp") {
@@ -562,6 +600,81 @@ export function createMockApi(): AkootiApi {
     async totpCode(id): Promise<RevealedSecret> {
       requireUnlocked();
       return reveal(findItem(id), "totp");
+    },
+
+    async totpDetails(id): Promise<TotpDetails> {
+      requireUnlocked();
+      const item = findItem(id);
+      const revealed = reveal(item, "totp");
+      const raw = item.totpSecret ?? "";
+      let period = 30;
+      let digits = 6;
+      let algorithm: TotpDetails["algorithm"] = "SHA1";
+      if (raw.startsWith("otpauth://")) {
+        try {
+          const parsed = new URL(raw);
+          const p = Number(parsed.searchParams.get("period") ?? 30);
+          const d = Number(parsed.searchParams.get("digits") ?? 6);
+          const alg = (parsed.searchParams.get("algorithm") ?? "SHA1").toUpperCase();
+          if (Number.isFinite(p) && p > 0) period = p;
+          if (d === 6 || d === 8) digits = d;
+          if (alg === "SHA1" || alg === "SHA256" || alg === "SHA512") algorithm = alg;
+        } catch {
+          // fallback defaults
+        }
+      }
+      return {
+        itemId: id,
+        value: revealed.value.padStart(digits, "0").slice(0, digits),
+        expiresAt: revealed.expiresAt,
+        period,
+        digits,
+        algorithm,
+      };
+    },
+
+    async listPasswordHistory(itemId): Promise<PasswordHistoryEntry[]> {
+      requireUnlocked();
+      return state.passwordHistory
+        .filter((entry) => entry.itemId === itemId)
+        .map(({ id, itemId: entryItemId, changedAt }) => ({ id, itemId: entryItemId, changedAt }));
+    },
+
+    async revealPasswordHistory(itemId, historyId): Promise<RevealedSecret> {
+      requireUnlocked();
+      const found = state.passwordHistory.find(
+        (entry) => entry.itemId === itemId && entry.id === historyId,
+      );
+      if (!found) {
+        throw new IpcError("not_found", "Entrée d'historique introuvable.");
+      }
+      return {
+        itemId,
+        field: "password",
+        value: found.value,
+        expiresAt: Date.now() + SECRET_TTL_SECONDS * 1_000,
+      };
+    },
+
+    async listPasskeys(itemId): Promise<PasskeyInfo[]> {
+      requireUnlocked();
+      return itemId ? state.passkeys.filter((pk) => pk.itemId === itemId) : [...state.passkeys];
+    },
+
+    async linkPasskeyToItem(passkeyId, itemId): Promise<PasskeyInfo> {
+      requireUnlocked();
+      const pk = state.passkeys.find((candidate) => candidate.id === passkeyId);
+      if (!pk) {
+        throw new IpcError("not_found", "Passkey introuvable.");
+      }
+      pk.itemId = itemId;
+      pk.updatedAt = now();
+      return { ...pk };
+    },
+
+    async deletePasskey(passkeyId): Promise<void> {
+      requireUnlocked();
+      state.passkeys = state.passkeys.filter((pk) => pk.id !== passkeyId);
     },
 
     async addItemCustomField(itemId, field) {
@@ -721,6 +834,27 @@ export function createMockApi(): AkootiApi {
     async syncResync(): Promise<SyncRun> {
       const run = await this.syncNow();
       return { ...run, full: true };
+    },
+
+    async syncRestoreVault(input: SyncRestoreInput): Promise<Folder[]> {
+      if (!input.supabaseUrl || !input.anonKey || !input.email || !input.supabasePassword) {
+        throw new IpcError("invalid_input", "Tous les champs Supabase sont requis.");
+      }
+      if (input.masterPassword !== MASTER_PASSWORD) {
+        throw new IpcError("invalid_credentials", "Mot de passe maître incorrect.");
+      }
+      state.hasVault = true;
+      state.unlocked = true;
+      state.sync = {
+        ...state.sync,
+        enabled: true,
+        connected: true,
+        supabaseUrl: input.supabaseUrl,
+        userId: "demo-user",
+        lastStatus: "success",
+        lastSyncAt: now(),
+      };
+      return state.folders;
     },
 
     async supabaseSetupSql(): Promise<string> {

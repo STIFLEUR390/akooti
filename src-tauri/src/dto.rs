@@ -378,6 +378,27 @@ pub struct RevealedSecretDto {
     pub expires_at: u64,
 }
 
+/// Current TOTP code together with the active generator parameters.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TotpDetailsDto {
+    pub item_id: String,
+    pub value: String,
+    pub expires_at: u64,
+    pub period: u32,
+    pub digits: u32,
+    pub algorithm: String,
+}
+
+/// Password history entry metadata (password hidden until explicitly revealed).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PasswordHistoryEntryDto {
+    pub id: String,
+    pub item_id: String,
+    pub changed_at: i64,
+}
+
 impl RevealedSecretDto {
     /// Wraps a core reveal result with a UI expiry.
     #[must_use]

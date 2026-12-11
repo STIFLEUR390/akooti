@@ -41,6 +41,8 @@ export interface CeremonyOptions {
   challenge: string;
   /** Credential ids the relying party accepts, base64url (assertion only). */
   allowCredentials: string[];
+  /** Existing credential ids excluded by registration. */
+  excludeCredentials?: string[];
   /** User verification the page asked for. */
   userVerification: string | null;
   /** Whether the page asked for a discoverable credential. */
@@ -56,17 +58,14 @@ const BASE64URL = /^[A-Za-z0-9_-]+$/;
 /**
  * Why this build cannot serve a ceremony, or `null` when it can.
  *
- * Two guarantees of the vault-side authenticator are visible here rather than
- * at the daemon: it never verifies a user (there is no sensor to do it with)
- * and it stores no discoverable credential (there is no account chooser). A
- * page that requires either is handed straight to the browser, which can.
+ * Security rule (max security): Akooti answers without user verification (`UV=0`);
+ * any site explicitly requiring hardware user verification (`required`) falls back
+ * cleanly to the browser/OS authenticator. Discoverable passkeys ARE supported via
+ * explicit user account selection.
  */
 export function unsupportedCeremony(options: CeremonyOptions): string | null {
   if (options.userVerification === "required") {
     return "this build cannot verify a user; using the browser authenticator";
-  }
-  if (options.residentKey) {
-    return "this build stores no discoverable credential; using the browser authenticator";
   }
   return null;
 }
@@ -118,6 +117,12 @@ export function isWebauthnRequest(value: unknown): value is WebauthnRequest {
     Array.isArray(candidate.allowCredentials) &&
     candidate.allowCredentials.length <= MAX_ALLOWED_CREDENTIALS &&
     candidate.allowCredentials.every((item) => typeof item === "string" && BASE64URL.test(item)) &&
+    (candidate.excludeCredentials === undefined ||
+      (Array.isArray(candidate.excludeCredentials) &&
+        candidate.excludeCredentials.length <= MAX_ALLOWED_CREDENTIALS &&
+        candidate.excludeCredentials.every(
+          (item) => typeof item === "string" && BASE64URL.test(item),
+        ))) &&
     optionalString(candidate.userVerification) &&
     typeof candidate.residentKey === "boolean"
   );

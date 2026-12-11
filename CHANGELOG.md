@@ -4,6 +4,26 @@ Toutes les versions notables d'Akooti. Format inspiré de
 [Keep a Changelog](https://keepachangelog.com/fr/1.1.0/), versionnage
 [SemVer](https://semver.org/lang/fr/).
 
+## [Non publié]
+
+### Ajouté
+
+- **2FA / TOTP complet** : support `otpauth://totp/...`, `SHA1`/`SHA256`/`SHA512`, 6 ou 8 chiffres et période personnalisée ; affichage QR Code SVG 100 % local (masqué après 30 s) et consultation de l'historique des mots de passe dans l'app desktop.
+- **Passkeys découvrables & gestion desktop** : migration `003_totp_passkeys.sql`, page dédiée **Passkeys** (lier/délier à une entrée, supprimer), `excludeCredentials`, `vaultPasskeyList` et sélecteur explicite Shadow DOM dans l'extension (confirmation utilisateur obligatoire, `UV=0` + repli navigateur si `UV=required`).
+- **Extension hybride & scan 2FA** ([`docs/guides/extension.md`](./docs/guides/extension.md)) :
+  - filtrage des identifiants par **sous-domaine** ou **domaine enregistrable (eTLD+1)** sur `primaryUrl` et `uris` ;
+  - 4 méthodes de capture 2FA (capture d'écran complète, sélection interactive de zone Shadow DOM, extraction JS du DOM, saisie manuelle `otpauth://` ou Base32) et sauvegarde chiffrée via `vaultSaveTotp` ;
+  - **relais Supabase E2EE en secours** (Argon2id + XChaCha20-Poly1305 en RAM, verrouillage auto 15 min) lorsque l'application desktop est fermée.
+- **Restauration multi-appareils** : restauration directe d'un coffre depuis Supabase au déverrouillage (`sync_restore_vault`).
+- **CI/CD & extensions** : build et packaging Chrome MV3 / Firefox MV2 dans `ci.yml` et `release.yml`, garde-fou complet `verify` avant publication automatique sur tag `v*`.
+
+### Corrigé & Sécurisé
+
+- **CDP SSRF & origine** : validation stricte de `origin` (fin de `starts_with` vulnérable aux domaines sosies) et restriction de l'endpoint CDP aux interfaces loopback.
+- **Correspondance URI `StartsWith`** : contrôle de frontière hôte/port/chemin empêchant qu'un domaine sosie ne corresponde à une règle `starts_with`.
+- **Synchronisation & intégrité** : suppression explicite des liaisons dossiers retirées (`item_folders`) lors du pull LWW, refus de suppression du dernier dossier d'une fiche, plafonds anti-DoS sur archives ZIP (64 Mio) et instantanés `.akooti` (512 Mio).
+- **Daemon & Presse-papiers** : vérification réelle du handshake dans `daemon_status`, rafraîchissement de jeton Realtime, mise à zéro (`Zeroizing`) du presse-papiers desktop, suppression immédiate du nonce DOM dans `webauthn-main.ts`, et correction de l'expiration/dérive du compteur TOTP desktop.
+
 ## [1.0.0] — 2026-11-18
 
 Première version stable : coffre local-first, agents IA sans fuite de secret,

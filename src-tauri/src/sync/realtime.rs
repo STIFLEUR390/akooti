@@ -27,12 +27,22 @@ pub struct RealtimeConfig {
 
 /// Runs the subscription until `stop` is set.
 ///
+/// `resolve_token` provides the freshest non-expired access token on every reconnect.
 /// `on_change` is called after a change event and after every successful
 /// reconnection (the caller then pulls the delta).
-pub fn run(config: &RealtimeConfig, stop: &AtomicBool, on_change: &dyn Fn()) {
+pub fn run(
+    config: &RealtimeConfig,
+    stop: &AtomicBool,
+    resolve_token: &dyn Fn() -> Option<String>,
+    on_change: &dyn Fn(),
+) {
     let mut backoff = 1_u64;
     while !stop.load(Ordering::Relaxed) {
-        if listen(config, stop, on_change).is_ok() {
+        let mut active = config.clone();
+        if let Some(fresh) = resolve_token() {
+            active.access_token = fresh;
+        }
+        if listen(&active, stop, on_change).is_ok() {
             backoff = 1;
         }
         if stop.load(Ordering::Relaxed) {

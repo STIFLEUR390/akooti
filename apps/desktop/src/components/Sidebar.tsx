@@ -293,6 +293,15 @@ export function Sidebar({
       <div className="sidebar__tools">
         <button
           type="button"
+          className={screen === "passkeys" ? "nav-item nav-item--active" : "nav-item"}
+          onClick={() => onScreen("passkeys")}
+          aria-current={screen === "passkeys" ? "page" : undefined}
+        >
+          <Icon name="passkey" />
+          <span className="nav-item__label">Passkeys</span>
+        </button>
+        <button
+          type="button"
           className={screen === "import" ? "nav-item nav-item--active" : "nav-item"}
           onClick={() => onScreen("import")}
           aria-current={screen === "import" ? "page" : undefined}

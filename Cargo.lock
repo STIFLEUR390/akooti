@@ -74,6 +74,7 @@ dependencies = [
  "tracing-subscriber",
  "tungstenite 0.30.0",
  "ureq",
+ "url",
  "zeroize",
 ]
 

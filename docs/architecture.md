@@ -190,11 +190,13 @@ page -> shim (MAIN) -> content script (ISOLATED) -> service worker -> pont -> da
   verbe.
 - L'authentificateur est **honnête sur ce qu'il est** : `fmt: "none"` (aucune
   attestation revendiquée), drapeau `UP` seul — jamais `UV`, puisque le coffre
-  s'ouvre avec un mot de passe et n'est pas un capteur — et aucun credential
-  découvrable, faute de sélecteur de compte côté daemon. Une cérémonie qui exige
-  `userVerification: "required"` ou `residentKey: "required"` est rendue au
-  navigateur par l'extension, avant tout aller-retour ; le daemon, lui, ne pose
-  jamais `UV`, donc un site qui regarde les drapeaux voit la vérité.
+  s'ouvre avec un mot de passe et n'est pas un capteur. Les credentials
+  découvrables (`residentKey`) sont pris en charge : lors d'une assertion sans
+  `allowCredentials`, l'extension interroge `vaultPasskeyList` et affiche un
+  **sélecteur de compte Shadow DOM fermé** exigeant un clic explicite de
+  l'utilisateur avant d'appeler `vaultPasskeyAssert`. Une cérémonie exigeant
+  `userVerification: "required"` est rendue au navigateur par l'extension avant
+  tout aller-retour.
 - La clé privée ne se stocke pas telle quelle : elle est chiffrée en
   XChaCha20-Poly1305 sous une AAD qui contient l'identifiant du credential, si
   bien qu'une ligne déplacée sur un autre credential ne s'authentifie plus. La

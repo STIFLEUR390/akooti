@@ -146,6 +146,41 @@ impl SupabaseClient {
         Ok(())
     }
 
+    /// Fetches the remote envelope for `user_id` when joining from a new device.
+    pub fn fetch_envelope(&self, user_id: &str) -> Result<Option<SyncEnvelope>, SyncError> {
+        let path = format!(
+            "/rest/v1/akooti_vault_envelopes?user_id=eq.{}&select=vault_id,kdf_salt,\
+             kdf_memory_kib,kdf_iterations,kdf_parallelism,wrapped_master_key,\
+             wrapped_key_nonce&limit=1",
+            encode_query_value(user_id)
+        );
+        let body = self.get(&path)?;
+        let rows: Vec<Value> = serde_json::from_str(&body).map_err(|_| SyncError::server())?;
+        let Some(row) = rows.into_iter().next() else {
+            return Ok(None);
+        };
+        let get_str = |key: &str| -> Result<String, SyncError> {
+            row.get(key)
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .ok_or_else(SyncError::server)
+        };
+        let get_i64 = |key: &str| -> Result<i64, SyncError> {
+            row.get(key)
+                .and_then(Value::as_i64)
+                .ok_or_else(SyncError::server)
+        };
+        Ok(Some(SyncEnvelope {
+            vault_id: get_str("vault_id")?,
+            kdf_salt: get_str("kdf_salt")?,
+            kdf_memory_kib: get_i64("kdf_memory_kib")?,
+            kdf_iterations: get_i64("kdf_iterations")?,
+            kdf_parallelism: get_i64("kdf_parallelism")?,
+            wrapped_master_key: get_str("wrapped_master_key")?,
+            wrapped_key_nonce: get_str("wrapped_key_nonce")?,
+        }))
+    }
+
     /// Upserts every record, one idempotent request per batch.
     pub fn push(&self, user_id: &str, records: &[SyncRecord]) -> Result<usize, SyncError> {
         if records.is_empty() {

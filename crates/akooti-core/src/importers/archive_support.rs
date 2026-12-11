@@ -4,6 +4,9 @@ use zeroize::Zeroizing;
 
 use super::error::ImportError;
 
+/// Maximum uncompressed size read from one archive entry (64 MiB), preventing zip bombs.
+const MAX_ARCHIVE_ENTRY_BYTES: u64 = 64 * 1024 * 1024;
+
 pub(crate) fn read_zip_entry(
     bytes: &[u8],
     suffix: &str,
@@ -18,8 +21,13 @@ pub(crate) fn read_zip_entry(
         }
     }
     let index = selected.ok_or(ImportError::CorruptSource)?;
-    let mut entry = archive.by_index(index)?;
+    let entry = archive.by_index(index)?;
     let mut output = Zeroizing::new(Vec::new());
-    entry.read_to_end(output.as_mut())?;
+    entry
+        .take(MAX_ARCHIVE_ENTRY_BYTES + 1)
+        .read_to_end(output.as_mut())?;
+    if output.len() as u64 > MAX_ARCHIVE_ENTRY_BYTES {
+        return Err(ImportError::CorruptSource);
+    }
     Ok(output)
 }

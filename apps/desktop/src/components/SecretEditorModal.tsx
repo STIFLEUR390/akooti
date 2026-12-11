@@ -118,26 +118,32 @@ export function SecretEditorModal({
         </section>
 
         <section className="secret-editor">
-          <h3>Secret TOTP</h3>
+          <h3>Secret TOTP (2FA)</h3>
           <p className="field__hint">
-            {item.hasTotp ? "Une graine TOTP est enregistrée." : "Aucune graine TOTP enregistrée."}
+            {item.hasTotp
+              ? "Une graine TOTP est enregistrée."
+              : "Aucune graine TOTP enregistrée. Saisissez une clé Base32 ou une URI otpauth://totp/…"}
           </p>
           <div className="field__inline">
             <input
               type="password"
               value={totp}
               onChange={(event) => setTotp(event.target.value)}
-              placeholder="Base32 (ex. JBSWY3DPEHPK3PXP)"
-              aria-label="Nouvelle graine TOTP"
+              placeholder="Base32 ou otpauth://totp/..."
+              aria-label="Nouvelle graine ou URI TOTP"
               spellCheck={false}
               autoComplete="off"
             />
             <button
               type="button"
               className="button button--primary"
-              disabled={totp.length === 0 || busy !== null}
+              disabled={totp.trim().length === 0 || busy !== null}
               onClick={async () => {
-                await write("totp", totp.trim().toUpperCase());
+                const raw = totp.trim();
+                const normalized = raw.toLowerCase().startsWith("otpauth://")
+                  ? raw
+                  : raw.toUpperCase();
+                await write("totp", normalized);
                 setTotp("");
               }}
             >

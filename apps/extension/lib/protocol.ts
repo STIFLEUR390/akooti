@@ -31,6 +31,26 @@ export const EMPTY_SELECTORS: SelectorSet = {
   submit: null,
 };
 
+/** URI rule carried on an item summary (never a secret). */
+export interface ItemUriSummary {
+  uri: string;
+  matchType: string;
+}
+
+/** Public passkey metadata returned for browser chooser prompts (no private key). */
+export interface PasskeySummary {
+  id: string;
+  credentialId: string;
+  rpId: string;
+  rpName: string;
+  userHandle: string;
+  userName: string;
+  itemId: string | null;
+  discoverable: boolean;
+  createdAt: number;
+  lastUsedAt: number | null;
+}
+
 /** Metadata-only item view returned by `vaultSearch`. */
 export interface ItemSummary {
   id: string;
@@ -39,6 +59,7 @@ export interface ItemSummary {
   primaryUrl: string | null;
   username: string | null;
   folderIds: string[];
+  uris?: ItemUriSummary[];
   hasTotp: boolean;
   expiresAt: number | null;
 }
@@ -66,6 +87,7 @@ export type DaemonRequest =
       origin: string;
       selectors: SelectorSet | null;
       target: FillTarget;
+      allowDomainMatch?: boolean;
     }
   | {
       method: "vaultPasskeyRegister";
@@ -76,6 +98,8 @@ export type DaemonRequest =
       userHandle: string;
       userName: string;
       challenge: string;
+      excludeCredentials?: string[];
+      discoverable?: boolean;
     }
   | {
       method: "vaultPasskeyAssert";
@@ -84,6 +108,22 @@ export type DaemonRequest =
       rpId: string;
       challenge: string;
       allowCredentials: string[];
+      selectedCredentialId?: string | null;
+    }
+  | {
+      method: "vaultPasskeyList";
+      token: string;
+      origin: string;
+      rpId: string;
+    }
+  | {
+      method: "vaultSaveTotp";
+      token: string;
+      itemId: string | null;
+      origin: string;
+      title: string | null;
+      username: string | null;
+      totpInput: string;
     };
 
 /**
@@ -118,6 +158,8 @@ export type DaemonResponse =
   | ({ protocolVersion: number; kind: "extensionFill" } & FillPayload)
   | ({ protocolVersion: number; kind: "passkeyRegistration" } & PasskeyCredentialJson)
   | ({ protocolVersion: number; kind: "passkeyAssertion" } & PasskeyCredentialJson)
+  | { protocolVersion: number; kind: "passkeyList"; passkeys: PasskeySummary[] }
+  | { protocolVersion: number; kind: "savedTotp"; item: ItemSummary }
   | { protocolVersion: number; kind: "error"; code: string; message: string };
 
 /** Stable error codes the daemon uses (see `docs/architecture.md` §5). */

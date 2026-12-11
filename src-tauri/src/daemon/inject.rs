@@ -13,6 +13,7 @@
 use akooti_core::{SecretString, Selectors};
 use akooti_ipc::{FillOutcome, FillStatus, SelectorOverride};
 use serde::Deserialize;
+use url::Url;
 
 /// Default DevTools endpoint.
 pub const DEFAULT_CDP_ENDPOINT: &str = "http://127.0.0.1:9222";
@@ -125,8 +126,49 @@ struct PageTarget {
     url: String,
 }
 
+fn is_loopback_host(host: &str) -> bool {
+    let clean = host.trim_matches(['[', ']']);
+    clean.eq_ignore_ascii_case("localhost")
+        || clean
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn validate_cdp_endpoint(endpoint: &str) -> Result<Url, &'static str> {
+    let parsed = Url::parse(endpoint).map_err(|_| "invalid CDP endpoint URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") {
+        return Err("the CDP endpoint must use http or https");
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err("the CDP endpoint has no host");
+    };
+    if !is_loopback_host(host) {
+        return Err("the CDP endpoint must target a loopback interface");
+    }
+    Ok(parsed)
+}
+
+fn url_matches_origin(page_url: &str, expected_origin: &str) -> bool {
+    let (Ok(page), Ok(expected)) = (Url::parse(page_url), Url::parse(expected_origin)) else {
+        return false;
+    };
+    if !matches!(page.scheme(), "http" | "https") || !matches!(expected.scheme(), "http" | "https")
+    {
+        return false;
+    }
+    page.origin() == expected.origin()
+}
+
+fn validate_ws_loopback(ws_url: &str) -> bool {
+    let Ok(parsed) = Url::parse(ws_url) else {
+        return false;
+    };
+    parsed.scheme() == "ws" && parsed.host_str().is_some_and(is_loopback_host)
+}
+
 fn page_target(endpoint: &str, origin: &str) -> Result<PageTarget, &'static str> {
-    let list_url = format!("{}/json/list", endpoint.trim_end_matches('/'));
+    let validated = validate_cdp_endpoint(endpoint)?;
+    let list_url = format!("{}/json/list", validated.as_str().trim_end_matches('/'));
     let mut response = ureq::get(&list_url)
         .config()
         .timeout_global(Some(std::time::Duration::from_secs(5)))
@@ -139,11 +181,13 @@ fn page_target(endpoint: &str, origin: &str) -> Result<PageTarget, &'static str>
         .map_err(|_| "the CDP target list is unreadable")?;
     let pages: Vec<PageTarget> =
         serde_json::from_str(&body).map_err(|_| "the CDP target list is malformed")?;
-    // The origin must match: filling the first page on the endpoint would send
-    // credentials into whatever tab happens to be focused.
+    // The serialized origin must match exactly: prefix matching would allow
+    // lookalike hosts (`https://app.test.evil.com` vs `https://app.test`).
     let matching = pages
         .iter()
-        .find(|page| page.url.starts_with(origin) && page.websocket_url.starts_with("ws://"))
+        .find(|page| {
+            url_matches_origin(&page.url, origin) && validate_ws_loopback(&page.websocket_url)
+        })
         .ok_or("no page target matches the requested origin")?;
     Ok(PageTarget {
         websocket_url: matching.websocket_url.clone(),
@@ -350,5 +394,32 @@ mod tests {
                 .detail
                 .is_some_and(|detail| detail.contains("extension-initiated"))
         );
+    }
+
+    #[test]
+    fn non_loopback_cdp_endpoints_and_origin_lookalikes_are_rejected() {
+        assert!(super::validate_cdp_endpoint("http://127.0.0.1:9222").is_ok());
+        assert!(super::validate_cdp_endpoint("http://localhost:9222").is_ok());
+        assert!(super::validate_cdp_endpoint("http://192.168.1.50:9222").is_err());
+        assert!(super::validate_cdp_endpoint("http://evil.example.com:9222").is_err());
+
+        assert!(super::url_matches_origin(
+            "https://app.example.test/login",
+            "https://app.example.test"
+        ));
+        assert!(!super::url_matches_origin(
+            "https://app.example.test.evil.com/login",
+            "https://app.example.test"
+        ));
+        assert!(!super::url_matches_origin(
+            "https://app.example.test:8443/login",
+            "https://app.example.test"
+        ));
+        assert!(super::validate_ws_loopback(
+            "ws://127.0.0.1:9222/devtools/page/1"
+        ));
+        assert!(!super::validate_ws_loopback(
+            "ws://10.0.0.5:9222/devtools/page/1"
+        ));
     }
 }

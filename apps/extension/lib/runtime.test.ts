@@ -12,6 +12,14 @@ const STATUS: RuntimeReply = {
     label: null,
     daemon: null,
     daemonError: null,
+    cloud: {
+      configured: false,
+      unlocked: false,
+      email: null,
+      supabaseUrl: null,
+      lastSyncedAt: null,
+    },
+    activeMode: "none",
   },
 };
 

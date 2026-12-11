@@ -18,7 +18,7 @@ détail.
 | [threat-model.md](./threat-model.md)     | Actifs, adversaires, frontières de confiance, risques résiduels           | on évalue une nouveauté ou une faille               |
 | [security-review.md](./security-review.md) | Revue 9.1 : constats, correctifs, tests de non-fuite                      | on prépare une release ou une réponse à un rapport  |
 | [release.md](./release.md)               | Versions, clés de signature, canal de mise à jour, checklist              | on publie une version                               |
-| [guides/](./guides/)                     | Guides utilisateur : installation, clients MCP, Supabase, S3, Drive, FAQ  | on installe, configure ou cherche une limite        |
+| [guides/](./guides/)                     | Guides utilisateur : installation, extension, MCP, Supabase, S3, Drive, FAQ | on installe, configure ou cherche une limite |
 | [adr/](./adr/README.md)                  | Décisions d'architecture datées, avec contexte et conséquences            | une décision structurante est prise ou contestée    |
 
 ## Parcours de lecture
@@ -71,7 +71,7 @@ sont suivies :
 | 5     | Pont IA : CLI, daemon IPC, serveur MCP Zero-Leak                 | ✅      |
 | 6     | Extension WXT multi-navigateurs, pont Native Messaging, passkeys | ✅      |
 | 7     | Santé du coffre : zxcvbn, réutilisation, HIBP k-Anonymity        | ✅      |
-| 8+    | Synchronisation Supabase E2EE, sauvegardes planifiées            | 🧭      |
+| 8+    | Synchronisation Supabase E2EE, sauvegardes planifiées            | ✅      |
 
 La phase 6 livrée : pont Native Messaging, `vaultExtensionFill`, popup, capture
 de sélecteurs, enregistrement des manifestes par `akooti native-register`, et un

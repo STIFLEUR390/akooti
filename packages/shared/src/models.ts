@@ -101,6 +101,44 @@ export interface RevealedSecret {
   expiresAt: number;
 }
 
+export interface TotpDetails {
+  itemId: string;
+  value: string;
+  expiresAt: number;
+  period: number;
+  digits: number;
+  algorithm: "SHA1" | "SHA256" | "SHA512";
+}
+
+export interface PasswordHistoryEntry {
+  id: string;
+  itemId: string;
+  changedAt: number;
+}
+
+export interface PasskeyInfo {
+  id: string;
+  itemId: string | null;
+  credentialId: string;
+  rpId: string;
+  rpName: string;
+  userHandle: string;
+  userName: string;
+  signCount: number;
+  discoverable: boolean;
+  createdAt: number;
+  updatedAt: number;
+  lastUsedAt: number | null;
+}
+
+export interface SyncRestoreInput {
+  supabaseUrl: string;
+  anonKey: string;
+  email: string;
+  supabasePassword: string;
+  masterPassword: string;
+}
+
 export type RoutingPatternType = "suffix" | "exact_host" | "cidr" | "regex";
 
 export interface RoutingRule {

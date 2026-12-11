@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import { browser } from "wxt/browser";
+import { itemMatchesOrigin, type UriMatchMode } from "../../lib/dom/match";
 import { isTokenShaped } from "../../lib/native/pairing";
 import { callRuntime, type RuntimeSend } from "../../lib/runtime";
 import type {
@@ -8,23 +9,10 @@ import type {
   RuntimeErrorCode,
   RuntimeReply,
   RuntimeRequest,
+  Scanned2faPreview,
 } from "../../lib/messages";
 import type { ItemSummary } from "../../lib/protocol";
 
-/**
- * Popup: pairing, search, blind fill and selector capture.
- *
- * The popup owns no secret. A fill or a copy asks the service worker, which asks
- * the daemon, which hands the values to the content script of the active tab;
- * the only thing that comes back here is a report (`fieldsFilled`, `submitted`)
- * or a field name.
- *
- * Typing filters the items already loaded, so the list answers at once without
- * a request. Submitting asks the daemon (audited) and can reach items beyond
- * that first page — the reason the field is not searched on each keystroke.
- */
-
-/** French headline for each failure code; the raw message stays a detail. */
 const FAILURE_TITLES: Record<RuntimeErrorCode, string> = {
   not_paired: "Extension non appairée",
   locked: "Coffre verrouillé",
@@ -40,7 +28,6 @@ const FAILURE_TITLES: Record<RuntimeErrorCode, string> = {
   internal: "Erreur interne",
 };
 
-/** Failure codes that describe the Native Messaging link, not an action. */
 const LINK_FAILURES: ReadonlySet<RuntimeErrorCode> = new Set([
   "host_missing",
   "daemon_unavailable",
@@ -50,34 +37,59 @@ const LINK_FAILURES: ReadonlySet<RuntimeErrorCode> = new Set([
   "context_lost",
 ]);
 
-/** What the popup shows under a title. */
 interface Failure {
   code: RuntimeErrorCode;
   title: string;
   detail: string | null;
 }
 
-type Phase = "loading" | "unpaired" | "paired";
+type TabView = "vault" | "totp" | "connect";
 
+const MATCH_MODE_KEY = "akootiMatchMode";
 const send: RuntimeSend = (message) => browser.runtime.sendMessage(message);
 
 export function App() {
-  const [phase, setPhase] = useState<Phase>("loading");
+  const [loading, setLoading] = useState(true);
+  const [tab, setTab] = useState<TabView>("connect");
   const [status, setStatus] = useState<ExtensionStatus | null>(null);
   const [busy, setBusy] = useState(false);
   const [failure, setFailure] = useState<Failure | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  // Machine pairing
   const [token, setToken] = useState("");
+
+  // Cloud fallback forms
+  const [cloudUrl, setCloudUrl] = useState("");
+  const [cloudAnon, setCloudAnon] = useState("");
+  const [cloudEmail, setCloudEmail] = useState("");
+  const [cloudPassword, setCloudPassword] = useState("");
+  const [masterPassword, setMasterPassword] = useState("");
+
+  // Vault list + filter
+  const [matchMode, setMatchMode] = useState<UriMatchMode>("subdomain");
   const [query, setQuery] = useState("");
   const [items, setItems] = useState<ItemSummary[]>([]);
   const [searched, setSearched] = useState(false);
   const [page, setPage] = useState<{ origin: string; kind: string } | null>(null);
   const [capture, setCapture] = useState<{ itemId: string; text: string } | null>(null);
+
+  // 2FA scanner
+  const [scans, setScans] = useState<Scanned2faPreview[]>([]);
+  const [selectedScanId, setSelectedScanId] = useState<string | null>(null);
+  const [manualTotp, setManualTotp] = useState("");
+  const [targetItemId, setTargetItemId] = useState<string>("");
+  const [newTotpTitle, setNewTotpTitle] = useState("");
+  const [newTotpUsername, setNewTotpUsername] = useState("");
+
   const alive = useRef(true);
 
-  /** Loads the first page of items and what the active tab looks like. */
-  async function loadVault(): Promise<void> {
-    const loaded = await callRuntime(send, { type: "akooti:search", query: "" });
+  async function loadVaultAndTab(): Promise<void> {
+    const [loaded, detected, pending] = await Promise.all([
+      callRuntime(send, { type: "akooti:search", query: "", limit: 500 }),
+      callRuntime(send, { type: "akooti:detect" }),
+      callRuntime(send, { type: "akooti:pending-2fa" }),
+    ]);
     if (!alive.current) {
       return;
     }
@@ -85,43 +97,75 @@ export function App() {
       setItems(loaded.items);
       setSearched(true);
     }
-    const detected = await callRuntime(send, { type: "akooti:detect" });
+    if (detected.ok && detected.kind === "detect") {
+      setPage({ origin: detected.origin, kind: detected.detection.kind });
+    }
+    if (pending.ok && pending.kind === "scan2fa" && pending.candidates.length > 0) {
+      setScans(pending.candidates);
+      const first = pending.candidates[0];
+      if (first) {
+        setSelectedScanId(first.scanId);
+        if (first.issuer) {
+          setNewTotpTitle(first.issuer);
+        }
+        if (first.account) {
+          setNewTotpUsername(first.account);
+        }
+      }
+      setTab("totp");
+    }
+  }
+
+  async function refreshStatus(switchToVault = true): Promise<void> {
+    const reply = await callRuntime(send, { type: "akooti:status" });
     if (!alive.current) {
       return;
     }
-    if (detected.ok && detected.kind === "detect") {
-      setPage({ origin: detected.origin, kind: detected.detection.kind });
+    if (!reply.ok || reply.kind !== "status") {
+      setFailure(reply.ok ? toFailure("internal", "") : toFailure(reply.code, reply.message));
+      setLoading(false);
+      setTab("connect");
+      return;
+    }
+    setStatus(reply.status);
+    setLoading(false);
+    const usable = reply.status.activeMode === "daemon" || reply.status.activeMode === "supabase";
+    if (usable) {
+      if (switchToVault) {
+        setTab("vault");
+      }
+      await loadVaultAndTab();
+    } else {
+      const [detected, pending] = await Promise.all([
+        callRuntime(send, { type: "akooti:detect" }),
+        callRuntime(send, { type: "akooti:pending-2fa" }),
+      ]);
+      if (!alive.current) {
+        return;
+      }
+      if (detected.ok && detected.kind === "detect") {
+        setPage({ origin: detected.origin, kind: detected.detection.kind });
+      }
+      if (pending.ok && pending.kind === "scan2fa" && pending.candidates.length > 0) {
+        setScans(pending.candidates);
+        setSelectedScanId(pending.candidates[0]?.scanId ?? null);
+      }
+      setTab("connect");
     }
   }
 
   useEffect(() => {
     alive.current = true;
     void (async () => {
-      const reply = await callRuntime(send, { type: "akooti:status" });
-      if (!alive.current) {
-        return;
+      try {
+        const stored = await browser.storage.local.get(MATCH_MODE_KEY);
+        if (stored[MATCH_MODE_KEY] === "domain" || stored[MATCH_MODE_KEY] === "subdomain") {
+          setMatchMode(stored[MATCH_MODE_KEY]);
+        }
+      } catch {
+        // Test environment without browser.storage
       }
-      if (!reply.ok) {
-        setFailure(toFailure(reply.code, reply.message));
-        setPhase("unpaired");
-        return;
-      }
-      if (reply.kind !== "status") {
-        setFailure({
-          code: "internal",
-          title: FAILURE_TITLES.internal,
-          detail: null,
-        });
-        setPhase("unpaired");
-        return;
-      }
-      setStatus(reply.status);
-      if (!reply.status.paired) {
-        setPhase("unpaired");
-        return;
-      }
-      setPhase("paired");
-      await loadVault();
+      await refreshStatus(true);
     })();
     return () => {
       alive.current = false;
@@ -140,26 +184,23 @@ export function App() {
     return reply;
   }
 
+  function changeMatchMode(next: UriMatchMode) {
+    setMatchMode(next);
+    try {
+      void browser.storage.local.set({ [MATCH_MODE_KEY]: next });
+    } catch {
+      // ignore in mock test
+    }
+  }
+
   async function pair(): Promise<void> {
     const reply = await run({ type: "akooti:pair", token, label: null });
     if (!reply || reply.kind !== "paired") {
       return;
     }
-    // The token field is cleared before the status refresh, so the secret never
-    // survives longer than the request that used it.
     setToken("");
     setNotice(`Appairée${reply.label ? ` — ${reply.label}` : ""}.`);
-    setPhase("loading");
-    const refreshed = await run({ type: "akooti:status" });
-    if (refreshed && refreshed.kind === "status") {
-      setStatus(refreshed.status);
-      setPhase(refreshed.status.paired ? "paired" : "unpaired");
-      if (refreshed.status.paired) {
-        await loadVault();
-      }
-    } else {
-      setPhase("unpaired");
-    }
+    await refreshStatus(true);
   }
 
   async function unpair(): Promise<void> {
@@ -167,17 +208,64 @@ export function App() {
     if (!reply) {
       return;
     }
-    setStatus(null);
+    setNotice("Jeton local dissocié.");
+    await refreshStatus(true);
+  }
+
+  async function signInCloud(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    const reply = await run({
+      type: "akooti:cloud-signin",
+      supabaseUrl: cloudUrl,
+      anonKey: cloudAnon,
+      email: cloudEmail,
+      password: cloudPassword,
+    });
+    if (!reply || reply.kind !== "cloud") {
+      return;
+    }
+    setCloudPassword("");
+    setNotice("Connecté à Supabase. Saisissez maintenant votre mot de passe maître.");
+    await refreshStatus(false);
+  }
+
+  async function unlockCloud(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    const reply = await run({ type: "akooti:cloud-unlock", masterPassword });
+    setMasterPassword("");
+    if (!reply || reply.kind !== "cloud") {
+      return;
+    }
+    setNotice(`Coffre Supabase déchiffré (${reply.itemCount ?? 0} entrées).`);
+    await refreshStatus(true);
+  }
+
+  async function syncCloud(): Promise<void> {
+    const reply = await run({ type: "akooti:cloud-sync" });
+    if (!reply || reply.kind !== "cloud") {
+      return;
+    }
+    setNotice(`Synchronisé depuis Supabase (${reply.itemCount ?? 0} entrées).`);
+    await loadVaultAndTab();
+  }
+
+  async function lockCloud(): Promise<void> {
+    await run({ type: "akooti:cloud-lock" });
     setItems([]);
-    setSearched(false);
-    setCapture(null);
-    setNotice("Extension dissociée.");
-    setPhase("unpaired");
+    setNotice("Session Supabase verrouillée (clé effacée de la RAM).");
+    await refreshStatus(false);
+  }
+
+  async function disconnectCloud(): Promise<void> {
+    await run({ type: "akooti:cloud-disconnect" });
+    setItems([]);
+    setNotice("Compte Supabase déconnecté.");
+    await refreshStatus(false);
   }
 
   async function search(event: FormEvent): Promise<void> {
     event.preventDefault();
-    const reply = await run({ type: "akooti:search", query });
+    const reply = await run({ type: "akooti:search", query, limit: 500 });
     if (!reply || reply.kind !== "search") {
       return;
     }
@@ -186,7 +274,7 @@ export function App() {
   }
 
   async function fill(item: ItemSummary): Promise<void> {
-    const reply = await run({ type: "akooti:fill", itemId: item.id });
+    const reply = await run({ type: "akooti:fill", itemId: item.id, matchMode });
     if (!reply || reply.kind !== "fill") {
       return;
     }
@@ -199,11 +287,11 @@ export function App() {
   }
 
   async function copy(item: ItemSummary, field: CopyField): Promise<void> {
-    const reply = await run({ type: "akooti:copy", itemId: item.id, field });
+    const reply = await run({ type: "akooti:copy", itemId: item.id, field, matchMode });
     if (!reply || reply.kind !== "copy") {
       return;
     }
-    setNotice(`${labelOf(reply.field)} copié — effacé du presse-papiers dans 30 s.`);
+    setNotice(`${labelOf(reply.field)} copié — effacé dans 30 s.`);
   }
 
   async function captureSelectors(item: ItemSummary): Promise<void> {
@@ -216,7 +304,7 @@ export function App() {
       return;
     }
     setCapture({ itemId: item.id, text: reply.report.text });
-    setNotice("Sélecteurs capturés : collez-les dans l'entrée du coffre.");
+    setNotice("Sélecteurs capturés.");
   }
 
   async function copyCapture(): Promise<void> {
@@ -227,13 +315,61 @@ export function App() {
     setNotice("Sélecteurs copiés.");
   }
 
-  const link = describeLink(status, phase, failure);
-  const tabHost = page ? hostOf(page.origin) : null;
+  async function trigger2faScan(method: "screenshot" | "region" | "dom"): Promise<void> {
+    setNotice(null);
+    const reply = await run({ type: "akooti:scan-2fa", method });
+    if (!reply || reply.kind !== "scan2fa") {
+      return;
+    }
+    if (reply.startedRegion) {
+      window.close();
+      return;
+    }
+    if (reply.error) {
+      setFailure({ code: "no_form", title: "Scan 2FA", detail: reply.error });
+    }
+    setScans(reply.candidates);
+    const first = reply.candidates[0] ?? null;
+    setSelectedScanId(first?.scanId ?? null);
+    if (first?.issuer && !newTotpTitle) {
+      setNewTotpTitle(first.issuer);
+    }
+    if (first?.account && !newTotpUsername) {
+      setNewTotpUsername(first.account);
+    }
+    if (reply.candidates.length > 0) {
+      setNotice(`${reply.candidates.length} secret(s) 2FA détecté(s).`);
+    }
+  }
+
+  async function save2fa(event: FormEvent): Promise<void> {
+    event.preventDefault();
+    const reply = await run({
+      type: "akooti:save-totp",
+      scanId: manualTotp.trim() ? null : selectedScanId,
+      manualInput: manualTotp.trim() || null,
+      itemId: targetItemId || null,
+      title: newTotpTitle.trim() || null,
+      username: newTotpUsername.trim() || null,
+    });
+    if (!reply || reply.kind !== "savedTotp") {
+      return;
+    }
+    setManualTotp("");
+    setScans([]);
+    setSelectedScanId(null);
+    setNotice(`2FA enregistré sur « ${reply.item.title} ».`);
+    await loadVaultAndTab();
+    setTab("vault");
+  }
+
+  const link = describeLink(status, failure);
   const filtered = items.filter((item) => matches(item, query));
-  const tabItems = tabHost
-    ? filtered.filter((item) => hostOf(item.primaryUrl ?? "") === tabHost)
+  const tabItems = page
+    ? filtered.filter((item) => itemMatchesOrigin(item, page.origin, matchMode))
     : [];
   const otherItems = filtered.filter((item) => !tabItems.includes(item));
+  const vaultUsable = status?.activeMode === "daemon" || status?.activeMode === "supabase";
 
   function itemRow(item: ItemSummary) {
     const expanded = capture?.itemId === item.id;
@@ -297,16 +433,18 @@ export function App() {
               TOTP
             </button>
           )}
-          <button
-            type="button"
-            className="chip"
-            disabled={busy}
-            onClick={() => void captureSelectors(item)}
-            aria-expanded={expanded}
-            title="Capturer les sélecteurs CSS de cet onglet"
-          >
-            Sélecteurs
-          </button>
+          {status?.activeMode === "daemon" && (
+            <button
+              type="button"
+              className="chip"
+              disabled={busy}
+              onClick={() => void captureSelectors(item)}
+              aria-expanded={expanded}
+              title="Capturer les sélecteurs CSS de cet onglet"
+            >
+              Sélecteurs
+            </button>
+          )}
         </div>
         {expanded && capture && (
           <div className="capture" aria-label="Sélecteurs capturés">
@@ -332,6 +470,34 @@ export function App() {
         </span>
       </header>
 
+      {!loading && (
+        <nav className="tabs" aria-label="Navigation de l'extension">
+          <button
+            type="button"
+            className={tab === "vault" ? "tab tab--active" : "tab"}
+            onClick={() => setTab("vault")}
+            disabled={!vaultUsable}
+          >
+            Identifiants
+          </button>
+          <button
+            type="button"
+            className={tab === "totp" ? "tab tab--active" : "tab"}
+            onClick={() => setTab("totp")}
+            disabled={!vaultUsable}
+          >
+            Scanner 2FA{scans.length > 0 ? ` (${scans.length})` : ""}
+          </button>
+          <button
+            type="button"
+            className={tab === "connect" ? "tab tab--active" : "tab"}
+            onClick={() => setTab("connect")}
+          >
+            Connexion
+          </button>
+        </nav>
+      )}
+
       <main className="body">
         <div className="alerts" aria-live="polite">
           {failure && (
@@ -343,54 +509,43 @@ export function App() {
           {notice && <p className="alert alert--success">{notice}</p>}
         </div>
 
-        {phase === "loading" && <p className="muted small">Chargement…</p>}
+        {loading && <p className="muted small">Chargement…</p>}
 
-        {phase === "unpaired" && (
-          <form
-            className="pair"
-            onSubmit={(event) => {
-              event.preventDefault();
-              void pair();
-            }}
-          >
-            <h2 className="pair__title">Appairer l'extension</h2>
-            <p className="muted small">
-              Dans Akooti, ouvrez <strong>Accès IA</strong>, créez un jeton avec les portées{" "}
-              <code>read_metadata</code> et <code>blind_fill</code>, puis collez-le ici.
-            </p>
-            <input
-              className="field"
-              type="password"
-              value={token}
-              onChange={(event) => setToken(event.target.value)}
-              placeholder="ak_mcp_…"
-              aria-label="Jeton d'accès"
-              autoComplete="off"
-              spellCheck={false}
-              autoFocus
-            />
-            <p className="muted small">
-              {token.length > 0 && !isTokenShaped(token)
-                ? "Un jeton Akooti commence par ak_mcp_ suivi de 64 caractères hexadécimaux."
-                : "Le jeton reste dans ce navigateur et n'est envoyé qu'au daemon local."}
-            </p>
-            <button
-              className="button button--primary button--block"
-              type="submit"
-              disabled={busy || !isTokenShaped(token)}
-            >
-              Appairer
-            </button>
-          </form>
-        )}
-
-        {phase === "paired" && (
+        {!loading && tab === "vault" && vaultUsable && (
           <>
-            <p className="page" title={page?.origin}>
-              {page
-                ? `${describeForm(page.kind)} sur ${page.origin}`
-                : "Aucun formulaire de connexion détecté sur cette page."}
-            </p>
+            <div className="match-bar">
+              <p className="page" title={page?.origin}>
+                {page
+                  ? `${describeForm(page.kind)} · ${hostOf(page.origin)}`
+                  : "Aucun onglet http(s)"}
+              </p>
+              <div className="segmented" role="group" aria-label="Portée du filtre d'URL">
+                <button
+                  type="button"
+                  className={
+                    matchMode === "subdomain"
+                      ? "segmented__btn segmented__btn--active"
+                      : "segmented__btn"
+                  }
+                  onClick={() => changeMatchMode("subdomain")}
+                  title="Correspondance exacte du sous-domaine"
+                >
+                  Sous-domaine
+                </button>
+                <button
+                  type="button"
+                  className={
+                    matchMode === "domain"
+                      ? "segmented__btn segmented__btn--active"
+                      : "segmented__btn"
+                  }
+                  onClick={() => changeMatchMode("domain")}
+                  title="Partage sur le domaine principal (eTLD+1)"
+                >
+                  Domaine
+                </button>
+              </div>
+            </div>
 
             <form className="search" onSubmit={(event) => void search(event)}>
               <input
@@ -410,7 +565,11 @@ export function App() {
             </form>
 
             <div className="results">
-              {tabItems.length > 0 && <h2 className="group">Pour cet onglet</h2>}
+              {tabItems.length > 0 && (
+                <h2 className="group">
+                  Pour cet onglet ({matchMode === "subdomain" ? "sous-domaine" : "domaine"})
+                </h2>
+              )}
               {tabItems.length > 0 && <ul className="items">{tabItems.map(itemRow)}</ul>}
               {otherItems.length > 0 && (
                 <h2 className="group">
@@ -418,110 +577,393 @@ export function App() {
                 </h2>
               )}
               {otherItems.length > 0 && <ul className="items">{otherItems.map(itemRow)}</ul>}
-              {filtered.length === 0 &&
-                (status?.daemon && !status.daemon.vaultUnlocked ? (
-                  <p className="empty">
-                    Coffre verrouillé : déverrouillez Akooti pour voir les identifiants.
-                  </p>
-                ) : searched ? (
-                  <p className="empty">
-                    {query.length > 0
-                      ? "Aucun identifiant ne correspond à cette recherche."
-                      : "Aucun identifiant dans le coffre."}
-                  </p>
-                ) : null)}
+              {filtered.length === 0 && searched && (
+                <p className="empty">
+                  {query.length > 0
+                    ? "Aucun identifiant ne correspond à cette recherche."
+                    : "Aucun identifiant dans le coffre."}
+                </p>
+              )}
             </div>
           </>
+        )}
+
+        {!loading && tab === "totp" && vaultUsable && (
+          <div className="scanner">
+            <p className="muted small">
+              Ajoutez la double authentification (2FA) pour{" "}
+              <strong>{page ? hostOf(page.origin) : "cet onglet"}</strong> :
+            </p>
+            <div className="scanner__actions">
+              <button
+                type="button"
+                className="button button--primary"
+                disabled={busy}
+                onClick={() => void trigger2faScan("screenshot")}
+              >
+                Capture d'écran
+              </button>
+              <button
+                type="button"
+                className="button"
+                disabled={busy}
+                onClick={() => void trigger2faScan("region")}
+              >
+                Sélectionner zone
+              </button>
+              <button
+                type="button"
+                className="button"
+                disabled={busy}
+                onClick={() => void trigger2faScan("dom")}
+              >
+                Extraction JS
+              </button>
+            </div>
+
+            {scans.length > 0 && (
+              <div className="scanner__found">
+                <span className="group">Secrets détectés</span>
+                {scans.map((scan) => (
+                  <label key={scan.scanId} className="scan-choice">
+                    <input
+                      type="radio"
+                      name="scanId"
+                      checked={selectedScanId === scan.scanId && !manualTotp.trim()}
+                      onChange={() => {
+                        setSelectedScanId(scan.scanId);
+                        setManualTotp("");
+                      }}
+                    />
+                    <span className="scan-choice__meta">
+                      <strong>{scan.issuer ?? scan.account ?? "Clé 2FA"}</strong>
+                      <span className="muted small">
+                        {scan.maskedSecret} · {scan.algorithm} · {scan.digits} ch. · {scan.period}s
+                      </span>
+                    </span>
+                  </label>
+                ))}
+              </div>
+            )}
+
+            <form className="pair" onSubmit={(event) => void save2fa(event)}>
+              <label className="field-group">
+                <span className="muted small">Ou saisissez une clé Base32 / URI otpauth://</span>
+                <input
+                  className="field"
+                  type="password"
+                  value={manualTotp}
+                  onChange={(event) => setManualTotp(event.target.value)}
+                  placeholder="JBSWY3DPEHPK3PXP ou otpauth://totp/..."
+                  autoComplete="off"
+                  spellCheck={false}
+                />
+              </label>
+
+              <label className="field-group">
+                <span className="muted small">Associer à une entrée existante</span>
+                <select
+                  className="field"
+                  value={targetItemId}
+                  onChange={(event) => setTargetItemId(event.target.value)}
+                >
+                  <option value="">Créer une nouvelle entrée</option>
+                  {(tabItems.length > 0 ? tabItems : items).map((it) => (
+                    <option key={it.id} value={it.id}>
+                      {it.title}
+                      {it.username ? ` (${it.username})` : ""}
+                    </option>
+                  ))}
+                </select>
+              </label>
+
+              {targetItemId === "" && (
+                <div className="scanner__new">
+                  <input
+                    className="field"
+                    value={newTotpTitle}
+                    onChange={(event) => setNewTotpTitle(event.target.value)}
+                    placeholder={`Titre (défaut : ${page ? hostOf(page.origin) : "Site"})`}
+                  />
+                  <input
+                    className="field"
+                    value={newTotpUsername}
+                    onChange={(event) => setNewTotpUsername(event.target.value)}
+                    placeholder="Identifiant (optionnel)"
+                  />
+                </div>
+              )}
+
+              <button
+                type="submit"
+                className="button button--primary button--block"
+                disabled={busy || (!selectedScanId && manualTotp.trim().length === 0)}
+              >
+                Enregistrer la 2FA dans le coffre
+              </button>
+            </form>
+          </div>
+        )}
+
+        {!loading && tab === "connect" && (
+          <div className="connect-stack">
+            <section className="item">
+              <div className="item__head">
+                <span className="item__title">1. Machine locale (Prioritaire)</span>
+                <span className="chip">
+                  {status?.daemon?.vaultUnlocked ? "Actif" : "Hors ligne"}
+                </span>
+              </div>
+              {!status?.paired ? (
+                <form
+                  className="pair"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    void pair();
+                  }}
+                >
+                  <p className="muted small">
+                    Appairez un jeton depuis <strong>Akooti → Accès IA</strong> (
+                    <code>read_metadata</code>, <code>blind_fill</code>,{" "}
+                    <code>create_and_fill</code>).
+                  </p>
+                  <input
+                    className="field"
+                    type="password"
+                    value={token}
+                    onChange={(event) => setToken(event.target.value)}
+                    placeholder="ak_mcp_…"
+                    aria-label="Jeton d'accès local"
+                    autoComplete="off"
+                    spellCheck={false}
+                  />
+                  <button
+                    className="button button--primary button--block"
+                    type="submit"
+                    disabled={busy || !isTokenShaped(token)}
+                  >
+                    Appairer à la machine
+                  </button>
+                </form>
+              ) : (
+                <div className="pair">
+                  <p className="muted small">
+                    Jeton <code>{status.maskedToken}</code>
+                    {status.daemon
+                      ? status.daemon.vaultUnlocked
+                        ? " — Daemon prêt (mots de passe, 2FA, passkeys)."
+                        : " — Coffre desktop verrouillé."
+                      : ` — ${status.daemonError ?? "Application Akooti fermée."}`}
+                  </p>
+                  <button
+                    type="button"
+                    className="button"
+                    disabled={busy}
+                    onClick={() => void unpair()}
+                  >
+                    Dissocier le jeton local
+                  </button>
+                </div>
+              )}
+            </section>
+
+            <section className="item">
+              <div className="item__head">
+                <span className="item__title">2. Relais Supabase E2EE (Secours)</span>
+                <span className="chip">
+                  {status?.cloud.unlocked
+                    ? "Déchiffré"
+                    : status?.cloud.configured
+                      ? "Verrouillé"
+                      : "Inactif"}
+                </span>
+              </div>
+
+              {!status?.cloud.configured ? (
+                <form className="pair" onSubmit={(event) => void signInCloud(event)}>
+                  <p className="muted small">
+                    Utilisé uniquement si la machine locale est fermée. Déchiffrement Argon2id +
+                    XChaCha20 en RAM (verrouillage auto 15 min).
+                  </p>
+                  <input
+                    className="field"
+                    type="url"
+                    value={cloudUrl}
+                    onChange={(event) => setCloudUrl(event.target.value)}
+                    placeholder="https://xxxxx.supabase.co"
+                    required
+                  />
+                  <input
+                    className="field"
+                    value={cloudAnon}
+                    onChange={(event) => setCloudAnon(event.target.value)}
+                    placeholder="Clé publique anon Supabase"
+                    required
+                  />
+                  <input
+                    className="field"
+                    type="email"
+                    value={cloudEmail}
+                    onChange={(event) => setCloudEmail(event.target.value)}
+                    placeholder="E-mail Supabase"
+                    required
+                  />
+                  <input
+                    className="field"
+                    type="password"
+                    value={cloudPassword}
+                    onChange={(event) => setCloudPassword(event.target.value)}
+                    placeholder="Mot de passe Supabase"
+                    required
+                  />
+                  <button
+                    type="submit"
+                    className="button button--primary button--block"
+                    disabled={busy}
+                  >
+                    Connecter Supabase
+                  </button>
+                </form>
+              ) : !status.cloud.unlocked ? (
+                <form className="pair" onSubmit={(event) => void unlockCloud(event)}>
+                  <p className="muted small">
+                    Compte : <strong>{status.cloud.email}</strong>. Saisissez votre mot de passe
+                    maître pour déchiffrer en mémoire :
+                  </p>
+                  <input
+                    className="field"
+                    type="password"
+                    value={masterPassword}
+                    onChange={(event) => setMasterPassword(event.target.value)}
+                    placeholder="Mot de passe maître du coffre"
+                    required
+                  />
+                  <div className="item__actions">
+                    <button
+                      type="submit"
+                      className="button button--primary"
+                      disabled={busy || masterPassword.length === 0}
+                    >
+                      Déchiffrer en RAM
+                    </button>
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      onClick={() => void disconnectCloud()}
+                    >
+                      Déconnecter
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <div className="pair">
+                  <p className="muted small">
+                    Connecté à <strong>{status.cloud.email}</strong> (mode zéro connaissance).
+                  </p>
+                  <div className="item__actions">
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      onClick={() => void syncCloud()}
+                    >
+                      Actualiser
+                    </button>
+                    <button
+                      type="button"
+                      className="button"
+                      disabled={busy}
+                      onClick={() => void lockCloud()}
+                    >
+                      Verrouiller
+                    </button>
+                    <button
+                      type="button"
+                      className="chip"
+                      disabled={busy}
+                      onClick={() => void disconnectCloud()}
+                    >
+                      Oublier
+                    </button>
+                  </div>
+                </div>
+              )}
+            </section>
+          </div>
         )}
       </main>
 
       <footer className="footer">
-        <span
-          className="footer__token"
-          title={
-            status?.paired
-              ? `Jeton ${status.maskedToken}${status.label ? ` — ${status.label}` : ""}`
-              : undefined
-          }
-        >
-          {status?.paired ? `Jeton ${status.maskedToken}` : "Aucun jeton"}
-          {status?.label ? ` — ${status.label}` : ""}
+        <span className="footer__token">
+          {status?.activeMode === "daemon"
+            ? `Mode : Machine (${status.maskedToken ?? "appairée"})`
+            : status?.activeMode === "supabase"
+              ? `Mode : Supabase E2EE (${status.cloud.email ?? "connecté"})`
+              : "En attente de connexion"}
         </span>
-        {phase === "paired" && (
-          <button type="button" className="chip" disabled={busy} onClick={() => void unpair()}>
-            Dissocier
-          </button>
-        )}
       </footer>
     </div>
   );
 }
 
-/** Native Messaging link state, then what the daemon says about the vault. */
 function describeLink(
   status: ExtensionStatus | null,
-  phase: Phase,
   failure: Failure | null,
 ): { label: string; tone: string; detail: string | null } {
+  if (status?.activeMode === "daemon") {
+    return {
+      label: "Machine liée",
+      tone: "success",
+      detail: "Native Messaging joignable, coffre déverrouillé.",
+    };
+  }
+  if (status?.activeMode === "supabase") {
+    return {
+      label: "Supabase E2EE",
+      tone: "success",
+      detail: "Mode secours déchiffré en mémoire (15 min).",
+    };
+  }
   if (failure?.code === "locked") {
     return {
       label: FAILURE_TITLES.locked,
       tone: "warn",
-      detail: "Déverrouillez Akooti pour remplir ou copier.",
+      detail: "Déverrouillez Akooti ou activez Supabase.",
     };
   }
   const linkFailure = failure && LINK_FAILURES.has(failure.code) ? failure : null;
   if (linkFailure) {
-    const tones: Partial<Record<RuntimeErrorCode, string>> = {
-      daemon_unavailable: "warn",
-      timeout: "warn",
-      protocol: "danger",
-      host_missing: "danger",
-    };
     return {
       label: FAILURE_TITLES[linkFailure.code],
-      tone: tones[linkFailure.code] ?? "muted",
+      tone: "warn",
       detail: linkFailure.detail,
     };
   }
-  if (phase === "unpaired" || !status?.paired) {
+  if (status?.paired && !status.daemon) {
     return {
-      label: "Non appairée",
-      tone: "muted",
-      detail: "Aucun jeton dans ce navigateur.",
-    };
-  }
-  if (!status.daemon) {
-    return {
-      label: "Application fermée",
+      label: "Machine fermée",
       tone: "warn",
-      detail: status.daemonError ?? "Le pont natif ne joint pas le daemon.",
-    };
-  }
-  if (!status.daemon.vaultUnlocked) {
-    return {
-      label: "Coffre verrouillé",
-      tone: "warn",
-      detail: "Déverrouillez Akooti pour remplir ou copier.",
+      detail: status.daemonError ?? "Ouvrez Akooti ou déverrouillez Supabase.",
     };
   }
   return {
-    label: "Daemon connecté",
-    tone: "success",
-    detail: "Native Messaging joignable, coffre déverrouillé.",
+    label: "Non connecté",
+    tone: "muted",
+    detail: "Appairez la machine locale ou connectez Supabase.",
   };
 }
 
 function describeForm(kind: string): string {
   switch (kind) {
     case "login":
-      return "Formulaire de connexion";
+      return "Connexion";
     case "signup":
-      return "Formulaire d'inscription";
+      return "Inscription";
     case "totp":
-      return "Demande de code à deux facteurs";
+      return "Code 2FA";
     default:
-      return "Formulaire";
+      return "Onglet";
   }
 }
 
@@ -536,7 +978,6 @@ function labelOf(field: CopyField): string {
   }
 }
 
-/** Fill reports use the page role names; the popup speaks French. */
 function fieldLabel(field: string): string {
   switch (field) {
     case "username":
@@ -554,7 +995,6 @@ function toFailure(code: RuntimeErrorCode, detail: string): Failure {
   return { code, title: FAILURE_TITLES[code], detail: detail.length > 0 ? detail : null };
 }
 
-/** Host of a URL, or "" when it does not parse. */
 function hostOf(url: string): string {
   try {
     return new URL(url).host;
@@ -563,16 +1003,20 @@ function hostOf(url: string): string {
   }
 }
 
-/** Accent- and case-insensitive filter over the loaded items. */
 function matches(item: ItemSummary, query: string): boolean {
   const needle = normalize(query);
   if (needle.length === 0) {
     return true;
   }
+  const uris = (item.uris ?? []).map((u) => u.uri).join(" ");
   return normalize(
-    [item.title, item.username ?? "", item.primaryUrl ?? "", hostOf(item.primaryUrl ?? "")].join(
-      " ",
-    ),
+    [
+      item.title,
+      item.username ?? "",
+      item.primaryUrl ?? "",
+      hostOf(item.primaryUrl ?? ""),
+      uris,
+    ].join(" "),
   ).includes(needle);
 }
 

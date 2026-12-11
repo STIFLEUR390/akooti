@@ -58,9 +58,9 @@ Le détail par fonction est dans [`docs/fonctionalites.md`](./docs/fonctionalite
 
 ### Authentification moderne
 
-- ✅ **TOTP intégré** — codes à 6 chiffres, SHA-1 / SHA-256, affichage temps réel, copie rapide et remplissage aveugle par le MCP (CDP).
-- ✅ **Passkeys (WebAuthn / FIDO2)** — le coffre crée et signe les credentials lui-même : clé P-256 chiffrée sous la clé maître, signature ES256, `clientDataJSON` reconstruit à partir de l'origine réelle de la page. Une cérémonie qu'il ne peut pas servir retombe sur le navigateur (voir [`docs/adr/0008`](./docs/adr/0008-extension-native-messaging.md)).
-- ⚠️ **Ce que ces passkeys ne font pas** — aucune attestation (`fmt: "none"`), aucune vérification de l'utilisateur (drapeau `UP` seul) et aucun credential découvrable : un site qui exige `userVerification: "required"` ou `residentKey: "required"` reçoit l'authentificateur du navigateur (voir [`docs/architecture.md`](./docs/architecture.md) §4.6).
+- ✅ **TOTP intégré** — codes 6/8 chiffres, `SHA1` / `SHA256` / `SHA512`, pas personnalisé, parsing `otpauth://totp/...`, affichage temps réel avec code QR local SVG (révélation 30 s) et scan direct depuis l'extension navigateur.
+- ✅ **Passkeys (WebAuthn / FIDO2)** — credentials P-256 (ES256) classiques et **découvrables** (`residentKey`), gestion complète dans l'interface desktop (lier à une entrée, délier, supprimer), sélecteur explicite Shadow DOM dans l'extension lors d'une connexion sans `allowCredentials`.
+- ⚠️ **Vérification utilisateur (`UV`) & attestation** — aucune attestation (`fmt: "none"`) et aucune vérification biométrique (`UP=1, UV=0`) : par sécurité, tout site exigeant `userVerification: "required"` retombe automatiquement sur l'authentificateur du navigateur (voir [`docs/architecture.md`](./docs/architecture.md) §4.6).
 - ⚠️ **Biométrie native** — trait d'union présent (Windows Hello, Touch ID, Linux Polkit / FIDO2), aucun fournisseur branché : l'interface masque le contrôle (voir [`docs/adr/0005`](./docs/adr/0005-biometrie-deverrouillage.md)).
 
 ### Routage & import universel

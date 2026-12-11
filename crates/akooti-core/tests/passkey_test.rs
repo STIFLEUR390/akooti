@@ -40,6 +40,9 @@ fn registration(challenge: &[u8]) -> PasskeyRegistration {
         user_handle: vec![7_u8; 16],
         user_name: "user@example.test".to_owned(),
         challenge: challenge.to_vec(),
+        exclude_credentials: Vec::new(),
+        discoverable: false,
+        item_id: None,
     }
 }
 
@@ -49,6 +52,7 @@ fn assertion(challenge: &[u8], credential_id: &[u8]) -> PasskeyAssertion {
         rp_id: RP_ID.to_owned(),
         challenge: challenge.to_vec(),
         allow_credentials: vec![credential_id.to_vec()],
+        selected_credential_id: None,
     }
 }
 
@@ -246,6 +250,7 @@ fn a_credential_belonging_to_another_relying_party_is_never_found() {
         rp_id: "other.test".to_owned(),
         challenge: vec![1_u8; 32],
         allow_credentials: vec![registered.credential_id.clone()],
+        selected_credential_id: None,
     };
     assert!(matches!(
         vault.passkey_assert(&principal, &elsewhere),
@@ -325,16 +330,103 @@ fn an_assertion_without_a_listed_credential_is_refused() {
         .authenticate_mcp_token(&issued.secret)
         .expect("authenticate");
 
-    // No account chooser here: an empty `allowCredentials` is not a request
-    // this authenticator can serve, and saying so is better than guessing.
+    // No account chooser here: an empty `allowCredentials` without
+    // `selected_credential_id` is not a request this authenticator can serve.
     let discoverable = PasskeyAssertion {
         origin: ORIGIN.to_owned(),
         rp_id: RP_ID.to_owned(),
         challenge: vec![1_u8; 32],
         allow_credentials: Vec::new(),
+        selected_credential_id: None,
     };
     assert!(matches!(
         vault.passkey_assert(&principal, &discoverable),
         Err(VaultError::InvalidInput(_))
     ));
+}
+
+#[test]
+fn exclude_credentials_blocks_duplicate_registration() {
+    let (_temp, paths) = fixture();
+    let mut vault = Vault::create(&paths, "password").expect("create");
+    let issued = vault
+        .create_mcp_token(token(vec![McpScope::BlindFill]))
+        .expect("issue");
+    let principal = vault
+        .authenticate_mcp_token(&issued.secret)
+        .expect("authenticate");
+
+    let first = vault
+        .passkey_register(&principal, &registration(&[1_u8; 32]))
+        .expect("register");
+    let mut second = registration(&[2_u8; 32]);
+    second.exclude_credentials = vec![first.credential_id];
+    assert!(matches!(
+        vault.passkey_register(&principal, &second),
+        Err(VaultError::InvalidInput(_))
+    ));
+}
+
+#[test]
+fn discoverable_passkey_lists_links_asserts_with_selection_and_deletes() {
+    use akooti_core::{ItemType, Selectors, VaultItemDraft};
+    let (_temp, paths) = fixture();
+    let mut vault = Vault::create(&paths, "password").expect("create");
+    let issued = vault
+        .create_mcp_token(token(vec![McpScope::BlindFill]))
+        .expect("issue");
+    let principal = vault
+        .authenticate_mcp_token(&issued.secret)
+        .expect("authenticate");
+
+    let item = vault
+        .create_item(VaultItemDraft {
+            item_type: ItemType::Login,
+            title: "Example".to_owned(),
+            primary_url: Some("https://example.test".to_owned()),
+            username: Some("user@example.test".to_owned()),
+            password: None,
+            totp_secret: None,
+            notes: None,
+            selectors: Selectors::default(),
+            created_by_agent: None,
+            expires_at: None,
+            favorite: false,
+            folder_ids: vec![PERSONAL_FOLDER_ID.to_owned()],
+            uris: Vec::new(),
+            custom_fields: Vec::new(),
+        })
+        .expect("item");
+
+    let mut reg = registration(&[5_u8; 32]);
+    reg.discoverable = true;
+    let registered = vault.passkey_register(&principal, &reg).expect("register");
+
+    let rp_list = vault
+        .list_passkeys_for_rp(&principal, "https://app.example.test", RP_ID)
+        .expect("rp list");
+    assert_eq!(rp_list.len(), 1);
+    assert!(rp_list[0].discoverable);
+
+    let linked = vault
+        .link_passkey(&rp_list[0].id, Some(&item.id))
+        .expect("link");
+    assert_eq!(linked.item_id.as_deref(), Some(item.id.as_str()));
+
+    let signed = vault
+        .passkey_assert(
+            &principal,
+            &PasskeyAssertion {
+                origin: "https://app.example.test".to_owned(),
+                rp_id: RP_ID.to_owned(),
+                challenge: vec![6_u8; 32],
+                allow_credentials: Vec::new(),
+                selected_credential_id: Some(registered.credential_id.clone()),
+            },
+        )
+        .expect("discoverable assert");
+    assert_eq!(signed.credential_id, registered.credential_id);
+
+    vault.delete_passkey(&linked.id).expect("delete");
+    assert!(vault.list_passkeys(None).expect("list all").is_empty());
 }

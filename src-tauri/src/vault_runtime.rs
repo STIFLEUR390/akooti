@@ -109,6 +109,19 @@ impl VaultRuntime {
         self.session().create(password)
     }
 
+    /// Restores a vault from a sync envelope and leaves it unlocked.
+    ///
+    /// # Errors
+    ///
+    /// Returns a vault error if credentials fail or local files already exist.
+    pub fn restore_from_envelope(
+        &self,
+        password: &str,
+        envelope: &akooti_core::SyncEnvelope,
+    ) -> Result<(), VaultError> {
+        self.session().restore_from_envelope(password, envelope)
+    }
+
     /// Unlocks the existing vault.
     ///
     /// # Errors

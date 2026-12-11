@@ -80,18 +80,19 @@ fn insert_row(
     now: i64,
 ) -> Result<(), VaultError> {
     let password = encrypt_optional(key, item_field_aad(id, "password"), draft.password.as_ref())?;
-    let totp = encrypt_optional(key, item_field_aad(id, "totp"), draft.totp_secret.as_ref())?;
+    let (totp, totp_params) = encrypt_totp(key, id, draft.totp_secret.as_ref())?;
     let notes = encrypt_optional(key, item_field_aad(id, "notes"), draft.notes.as_ref())?;
     connection.execute(
         "INSERT INTO vault_items (
            id, item_type, title, primary_url, username,
            encrypted_password, password_nonce, encrypted_totp_secret, totp_nonce,
+           totp_algorithm, totp_digits, totp_period,
            encrypted_notes, notes_nonce, username_selector, password_selector,
            totp_selector, submit_selector, password_updated_at, created_by_agent,
            expires_at, favorite, created_at, updated_at
          ) VALUES (
-           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15,
-           ?16, ?17, ?18, ?19, ?20, ?20
+           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16,
+           ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?23
          )",
         params![
             id,
@@ -103,6 +104,9 @@ fn insert_row(
             password.as_ref().map(|value| value.nonce),
             totp.as_ref().map(|value| value.ciphertext.as_slice()),
             totp.as_ref().map(|value| value.nonce),
+            totp_params.algorithm.as_str(),
+            i64::from(totp_params.digits),
+            i64::from(totp_params.period),
             notes.as_ref().map(|value| value.ciphertext.as_slice()),
             notes.as_ref().map(|value| value.nonce),
             draft.selectors.username,
@@ -127,19 +131,20 @@ fn update_row(
     now: i64,
 ) -> Result<(), VaultError> {
     let password = encrypt_optional(key, item_field_aad(id, "password"), draft.password.as_ref())?;
-    let totp = encrypt_optional(key, item_field_aad(id, "totp"), draft.totp_secret.as_ref())?;
+    let (totp, totp_params) = encrypt_totp(key, id, draft.totp_secret.as_ref())?;
     let notes = encrypt_optional(key, item_field_aad(id, "notes"), draft.notes.as_ref())?;
     connection.execute(
         "UPDATE vault_items SET
            item_type = ?2, title = ?3, primary_url = ?4, username = ?5,
            encrypted_password = ?6, password_nonce = ?7,
            encrypted_totp_secret = ?8, totp_nonce = ?9,
-           encrypted_notes = ?10, notes_nonce = ?11,
-           username_selector = ?12, password_selector = ?13,
-           totp_selector = ?14, submit_selector = ?15,
+           totp_algorithm = ?10, totp_digits = ?11, totp_period = ?12,
+           encrypted_notes = ?13, notes_nonce = ?14,
+           username_selector = ?15, password_selector = ?16,
+           totp_selector = ?17, submit_selector = ?18,
            zxcvbn_score = NULL, password_sha1_prefix = NULL, is_compromised = 0,
-           password_updated_at = ?16, created_by_agent = ?17,
-           expires_at = ?18, favorite = ?19, updated_at = ?20
+           password_updated_at = ?19, created_by_agent = ?20,
+           expires_at = ?21, favorite = ?22, updated_at = ?23
          WHERE id = ?1 AND deleted_at IS NULL",
         params![
             id,
@@ -151,6 +156,9 @@ fn update_row(
             password.as_ref().map(|value| value.nonce),
             totp.as_ref().map(|value| value.ciphertext.as_slice()),
             totp.as_ref().map(|value| value.nonce),
+            totp_params.algorithm.as_str(),
+            i64::from(totp_params.digits),
+            i64::from(totp_params.period),
             notes.as_ref().map(|value| value.ciphertext.as_slice()),
             notes.as_ref().map(|value| value.nonce),
             draft.selectors.username,
@@ -252,6 +260,30 @@ fn encrypt_optional(
     value
         .map(|secret| encrypt_string(key, secret.expose(), &aad))
         .transpose()
+}
+
+fn encrypt_totp(
+    key: &[u8; KEY_LEN],
+    item_id: &str,
+    value: Option<&SecretString>,
+) -> Result<(Option<EncryptedValue>, crate::totp::TotpParams), VaultError> {
+    let Some(secret) = value else {
+        return Ok((None, crate::totp::TotpParams::default()));
+    };
+    let parsed = match crate::totp::parse_totp_input(secret.expose()) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            // Keep importer compatibility for arbitrary raw seeds while still encrypting safely.
+            let encrypted = encrypt_string(key, secret.expose(), &item_field_aad(item_id, "totp"))?;
+            return Ok((Some(encrypted), crate::totp::TotpParams::default()));
+        }
+    };
+    let encrypted = encrypt_string(
+        key,
+        parsed.secret.expose(),
+        &item_field_aad(item_id, "totp"),
+    )?;
+    Ok((Some(encrypted), parsed.params))
 }
 
 fn item_field_aad(item_id: &str, field: &str) -> Vec<u8> {
